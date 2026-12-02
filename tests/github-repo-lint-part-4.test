@@ -381,13 +381,19 @@ pr_ship_marker_unit_out="$(
     # a release PR may use its own merge command, and the merge confirmation names the issues it closes.
     for needle in \
       "git diff --cached --name-only" \
+      "read the staged hunks too" \
+      "use it only when every layer has passed its quality gates" \
       "commits exactly the staged set checked above" \
       "normally already registered as a one-branch stack" \
       "CI_RERUN_RUNNER_NOT_ACQUIRED" \
       "make do-release" \
       "approval to merge is not it" \
       "general approval to merge is not that confirmation" \
-      "name the branch you are on"; do
+      "name the branch you are on" \
+      "ship both layers in one PR" \
+      "marks every layer'"'"'s PR ready" \
+      "read its failed jobs first" \
+      "no job ran and failed on its own"; do
       if ! grep -qF -- "$needle" <<<"$gh_stack_rendered"; then
         printf "template_missing:%s\n" "$needle"
         exit 1
