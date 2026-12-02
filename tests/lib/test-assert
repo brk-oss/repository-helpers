@@ -13,11 +13,22 @@ export GITHUB_API_PACING
 : "${DEP_UPDATER_TIMINGS_FILE=}"
 export DEP_UPDATER_TIMINGS_FILE
 
+# Tests never write the review loop's log file under the caller's real home (tests/agent-review-loop-watchdog.test
+# opts in with its own directory).
+: "${AGENT_REVIEW_LOOP_LOG:=0}"
+export AGENT_REVIEW_LOOP_LOG
+
 # Tests never run, or spend review allowance on, the host's CodeRabbit CLI; a path that is not
 # executable makes scripts/dev/coderabbit-cli-review report it missing (tests/coderabbit-cli-review.test
 # opts in with a stub).
 : "${CODERABBIT_BIN:=/nonexistent/coderabbit}"
 export CODERABBIT_BIN
+
+# Tests never read the caller's git configuration: a host `commit.gpgsign=true`, hook path or identity
+# would otherwise leak into the throwaway repositories a test creates and change its result (or prompt
+# for a passphrase). `/dev/null` reads as an empty config, so signing defaults to off.
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_SYSTEM=/dev/null
 
 # test_init resets counters used by pass_case/fail_case.
 test_init() {

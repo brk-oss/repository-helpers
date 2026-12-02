@@ -955,7 +955,7 @@ promote_out="$(
     fails=""
     # Dual-path org rules (#637): missing agents is SUGGEST under routine and
     # --strict-onboarding; FAIL only under --new-repo.
-    for fn in rp_check_no_secret_exposure rp_check_pre_pr_checks_rule rp_check_remote_timeouts_retries rp_check_github_api_throttle rp_check_github_content_formatting; do
+    for fn in rp_check_no_secret_exposure rp_check_pre_pr_checks_rule rp_check_remote_timeouts_retries rp_check_github_api_throttle rp_check_github_content_formatting rp_check_coderabbit_skills; do
       rp_strict_onboarding=0; rp_new_repo=0
       [[ "$(rc "$fn" the-hcma/example-repo)" == 0 ]] || fails="$fails ${fn}:routine-should-pass"
       rp_strict_onboarding=1; rp_new_repo=0
@@ -1857,10 +1857,9 @@ if grep -qF 'rp_queue_org_agents_rule_pair' "$lib" \
   && grep -qF "'pr-ship-and-review' 'pr-ship-and-review agents rule + Cursor shim'" "$lib" \
   && grep -qF 'rp_pr_ship_and_review_rule_template' "$lib" \
   && grep -qF 'rp_pr_ship_and_review_shim_template' "$lib" \
-  && grep -qF 'rp_pr_ship_and_review_rule_template_for_marker' "$lib" \
+  && grep -qF 'rp_pr_ship_and_review_rule_content_for_apply_fix' "$lib" \
   && grep -qF 'rp_pr_ship_stacking_marker_for_slug' "$lib" \
   && grep -qF 'runner_exec_stdout "repo-practices pr-ship template urls"' "$lib" \
-  && grep -qF 'runner_exec_stdout "repo-practices pr-ship gh-stack marker"' "$lib" \
   && grep -qF 'runner_exec_stdout "repo-practices stacking-tool template urls"' "$lib"; then
   printf '[PASS] pr-ship-rule: --apply-fix queues dual-path agents rule + Cursor shim\n'
   pass=$(( pass + 1 ))
@@ -1873,7 +1872,7 @@ printf '\n=== static: stacking-tool check and apply-fix wiring ===\n'
 if grep -qF 'rp_check_stacking_tool' "$lib" \
   && grep -qF 'rp_check_stacking_docs_consistency' "$lib" \
   && grep -qF 'rp_pr_ship_has_graphite_only_submit_snippet' "$lib" \
-  && grep -qF 'rp_pr_ship_and_review_rule_template_for_marker' "$lib" \
+  && grep -qF 'rp_pr_ship_and_review_rule_content_for_apply_fix' "$lib" \
   && grep -qF 'rp_agents_md_prescribes_graphite_primary_stacking' "$lib" \
   && grep -qF 'sync-pr-ship-stacking-docs' "$lib" \
   && grep -qF 'add-stacking-tool-marker' "$lib" \
@@ -1988,6 +1987,25 @@ sa_api_out="$(
       rp_strict_onboarding=0
       r="$(run "${dir}/${bad}.json")"; [[ "${r%%|*}" == 0 ]] && grep -qF SUGGEST <<<"$r" || { echo "${bad}/routine: $r"; exit 1; }
     done
+
+    # advisory mode (pre-pr-checks, #874): a missing, stale or corrupt entry is a SUGGEST, never a FAIL,
+    # even under --strict-onboarding and --new-repo
+    export GITHUB_REPO_LINT_INTAKE_ADVISORY=1
+    for mode in strict new; do
+      rp_strict_onboarding=0; rp_new_repo=0
+      if [[ "$mode" == strict ]]; then rp_strict_onboarding=1; else rp_new_repo=1; fi
+      for ledger in "${dir}/empty.json" "$stale" "${dir}/corrupt.json"; do
+        r="$(run "$ledger")"
+        [[ "${r%%|*}" == 0 ]] && grep -qF SUGGEST <<<"$r" && ! grep -qF CHECK_FAIL <<<"$r" \
+          || { echo "advisory/${mode}/${ledger##*/}: $r"; exit 1; }
+      done
+    done
+    unset GITHUB_REPO_LINT_INTAKE_ADVISORY
+    rp_strict_onboarding=0; rp_new_repo=0
+    # and the same inputs still FAIL once the switch is off
+    rp_strict_onboarding=1
+    r="$(run "${dir}/empty.json")"; [[ "${r%%|*}" != 0 ]] || { echo "advisory off: $r"; exit 1; }
+    rp_strict_onboarding=0
 
     # fresh entry: OK everywhere
     rp_new_repo=1
@@ -2272,7 +2290,7 @@ if grep -qF 'rp_check_github_content_formatting' "$lib" \
   && grep -qF '@@GH_CONTENT_FORMATTING_RULE_URL@@' "$lib" \
   && grep -qF 'repo-practices-cursor/github-content-formatting.mdc' "$lib" \
   && grep -qF 'if ! rp_check_github_content_formatting "$slug"; then' "$lib" \
-  && grep -qF 'repo-practices-after-config-change, github-api-throttle, github-content-formatting, stacking-tool' "$lib"; then
+  && grep -qF 'repo-practices-after-config-change, github-api-throttle, github-content-formatting, coderabbit-skills, stacking-tool' "$lib"; then
   printf '[PASS] github-content-formatting: lint check, apply-fix wiring, and dispatch present\n'
   pass=$(( pass + 1 ))
 else
@@ -2692,7 +2710,7 @@ if [[ -f "$consumer_rule" ]] \
   && grep -qF 'read the canonical Skill' "$consumer_rule" \
   && grep -qF '.agents/skills/ship-and-review/SKILL.md' "$consumer_rule" \
   && grep -qF '.github/stacking-tool' "$consumer_rule" \
-  && grep -qF 'gt create' "$consumer_rule" \
+  && ! grep -qF 'gt create' "$consumer_rule" \
   && grep -qF 'gh stack' "$consumer_rule" \
   && ! grep -qF 'scripts/dev/ship-and-review' "$consumer_rule" \
   && ! grep -qF 'submit-stack' "$consumer_rule"; then

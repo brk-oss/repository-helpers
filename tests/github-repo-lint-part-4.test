@@ -338,48 +338,216 @@ else
   fail=$(( fail + 1 ))
 fi
 
-printf '\n=== unit: pr-ship apply-fix template matches stacking-tool marker ===\n'
+printf '\n=== unit: the pr-ship template is gh-stack only and safe to paste (#864) ===\n'
 pr_ship_marker_unit_out="$(
   bash -c '
     set -euo pipefail
     # shellcheck disable=SC1091
     source "$1"
-    graphite_rendered="$(rp_pr_ship_and_review_rule_template_for_marker "$2")"
-    gh_stack_rendered="$(rp_pr_ship_and_review_rule_template_for_marker "$3")"
-    if ! rp_pr_ship_has_graphite_only_submit_snippet "$graphite_rendered"; then
-      printf "graphite_template_not_graphite_only\n"
+    gh_stack_rendered="$(rp_pr_ship_and_review_rule_template)"
+    if rp_pr_ship_has_graphite_only_submit_snippet "$gh_stack_rendered" \
+      || grep -qE "gt (create|submit|modify)" <<<"$gh_stack_rendered"; then
+      printf "template_still_has_graphite_leftovers\n"
       exit 1
     fi
-    if rp_pr_ship_has_graphite_only_submit_snippet "$gh_stack_rendered"; then
-      printf "gh_stack_template_still_graphite_only\n"
+    if grep -qiE "graphite. or .gh-stack|When marker is graphite|keeps it non-interactive" <<<"$gh_stack_rendered"; then
+      printf "template_still_has_graphite_or_unsourced_text\n"
       exit 1
     fi
-    if ! grep -qE "^gt create " <<<"$graphite_rendered" \
-      || ! grep -qE "^# gh stack init" <<<"$graphite_rendered"; then
-      printf "graphite_template_submit_block\n"
+    if grep -qE "^#? ?git add (-A|--all)" <<<"$gh_stack_rendered"; then
+      printf "template_stages_everything\n"
       exit 1
     fi
-    if ! grep -qE "^# gt create " <<<"$gh_stack_rendered" \
-      || ! grep -qE "^gh stack init" <<<"$gh_stack_rendered" \
-      || ! grep -qE "^gh stack submit" <<<"$gh_stack_rendered"; then
-      printf "gh_stack_template_submit_block\n"
+    for cmd in "gh stack init <current-branch>" "git add <path>" "gh stack submit --auto --open"; do
+      if ! grep -qE "^# ${cmd}" <<<"$gh_stack_rendered"; then
+        printf "submit_block_line_not_a_commented_placeholder:%s\n" "$cmd"
+        exit 1
+      fi
+    done
+    if grep -qE "^(gh stack|git (add|commit))" <<<"$gh_stack_rendered"; then
+      printf "submit_block_has_a_live_command\n"
       exit 1
     fi
-    if ! rp_pr_ship_and_review_rule_is_valid "$graphite_rendered" "the-hcma/example-repo" \
-      || ! rp_pr_ship_and_review_rule_is_valid "$gh_stack_rendered" "the-hcma/example-repo"; then
+    if ! grep -qF "template, not a script to paste" <<<"$gh_stack_rendered"; then
+      printf "submit_block_not_marked_as_template\n"
+      exit 1
+    fi
+    if ! rp_pr_ship_and_review_rule_is_valid "$gh_stack_rendered" "the-hcma/example-repo"; then
       printf "rendered_template_invalid\n"
       exit 1
     fi
+    # Review findings from the org rollout (#894): the submit block checks the staged set and commits exactly
+    # that set (no pathspec), init is not run in a start-development worktree, a runner outage is not a flake,
+    # a release PR may use its own merge command, and the merge confirmation names the issues it closes.
+    for needle in \
+      "git diff --cached --name-only" \
+      "read the staged hunks too" \
+      "use it only when every layer has passed its quality gates" \
+      "commits exactly the staged set checked above" \
+      "normally already registered as a one-branch stack" \
+      "CI_RERUN_RUNNER_NOT_ACQUIRED" \
+      "make do-release" \
+      "approval to merge is not it" \
+      "general approval to merge is not that confirmation" \
+      "name the branch you are on" \
+      "ship both layers in one PR" \
+      "marks every layer'"'"'s PR ready" \
+      "push the bare command without" \
+      "read its failed jobs first" \
+      "no job ran and failed on its own"; do
+      if ! grep -qF -- "$needle" <<<"$gh_stack_rendered"; then
+        printf "template_missing:%s\n" "$needle"
+        exit 1
+      fi
+    done
+    # The template carries the flaky-test policy (#884); a rule that predates it does not, and stays valid.
+    if ! rp_pr_ship_and_review_rule_has_flaky_policy "$gh_stack_rendered"; then
+      printf "template_without_flaky_policy\n"
+      exit 1
+    fi
+    if rp_pr_ship_and_review_rule_has_flaky_policy "${gh_stack_rendered//CI_FLAKE_DETECTED/}"; then
+      printf "policy_check_always_true\n"
+      exit 1
+    fi
+    if ! rp_pr_ship_and_review_rule_is_valid "${gh_stack_rendered//CI_FLAKE_DETECTED/}" "the-hcma/example-repo"; then
+      printf "old_rule_must_stay_valid_during_rollout\n"
+      exit 1
+    fi
     printf "ok\n"
-  ' bash "$lib" graphite gh-stack
+  ' bash "$lib"
 )" || pr_ship_marker_unit_out="fail:${pr_ship_marker_unit_out}"
 if [[ "$pr_ship_marker_unit_out" == 'ok' ]]; then
-  printf '[PASS] pr-ship apply-fix: gh-stack marker uncomments gh stack submit lines\n'
+  printf '[PASS] pr-ship apply-fix: the template has no Graphite leftovers, a paste-safe submit block, and the flaky-test policy (an older rule stays valid)\n'
   pass=$(( pass + 1 ))
 else
-  printf '[FAIL] pr-ship apply-fix: marker-aware template render (%s)\n' \
-    "$pr_ship_marker_unit_out"
+  printf '[FAIL] pr-ship apply-fix: template render (%s)\n' "$pr_ship_marker_unit_out"
   fail=$(( fail + 1 ))
+fi
+
+printf '\n=== static: rule templates cite their sources and agree on where merge-stack runs (#864) ===\n'
+tpl_ship="$(<"${lib%/*}/repo-practices-agents/rules/pr-ship-and-review.md")"
+tpl_stack="$(<"${lib%/*}/repo-practices-agents/rules/stacking-tool.md")"
+tpl_pre="$(<"${lib%/*}/repo-practices-agents/rules/pre-pr-checks.md")"
+for case_spec in \
+  'pr-ship cites merge-stack --help for the refused graphite marker|merge-stack --help|ship' \
+  'pr-ship says merge-stack runs from the feature worktree of the repository that owns the PR|feature worktree of the repository that owns the PR|ship' \
+  'stacking-tool says merge-stack runs from the feature worktree of the repository that owns the PR|feature worktree of the repository that owns the PR|stack' \
+  'stacking-tool cites merge-stack --help for the refused graphite marker|merge-stack --help|stack' \
+  'stacking-tool names the linter as the source of the unsigned-commits claim|github-repo-lint` fails a|stack' \
+  'pre-pr-checks cites merge-stack --help for the refused graphite marker|merge-stack --help|pre'; do
+  IFS='|' read -r label needle which <<<"$case_spec"
+  case "$which" in ship) hay="$tpl_ship" ;; stack) hay="$tpl_stack" ;; *) hay="$tpl_pre" ;; esac
+  if grep -qF -- "$needle" <<<"$hay"; then
+    printf '[PASS] %s\n' "$label"
+    pass=$(( pass + 1 ))
+  else
+    printf '[FAIL] %s\n' "$label"
+    fail=$(( fail + 1 ))
+  fi
+done
+printf '\n=== unit: a valid pr-ship rule without the flaky-test policy is a SUGGEST and an --apply-fix refresh (#884) ===\n'
+flaky_out="$(
+  bash -c '
+    set -uo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    queued=""
+    rp_fetch_org_rule_text() { printf -v "$4" "%s" "$RULE_TEXT"; printf -v "$5" "%s" 0; }
+    rp_org_agents_rule_dual_path_outcome() { return 0; }
+    rp_queue_org_agents_rule_pair() { queued+=" $6"; }
+    rp_pr_ship_and_review_shim_content_for_apply_fix() { printf shim; }
+    rp_log_suggest() { printf "SUGGEST:%s\n" "$1"; }
+    current="$(rp_pr_ship_and_review_rule_template)"
+    old="${current//CI_FLAKE_DETECTED/}"
+    printf "suggest_count=%s\n" "$(rp_suggest=1 rp_apply_fix=1 RULE_TEXT="$old" rp_check_pr_ship_and_review_rule the-hcma/example-repo | grep -c "^SUGGEST:.*flaky-test policy")"
+    RULE_TEXT="$old" rp_suggest=1 rp_apply_fix=1 rp_check_pr_ship_and_review_rule the-hcma/example-repo >/dev/null
+    printf "apply_queued=[%s]\n" "$queued"
+    queued=""
+    rp_suggest=0 rp_apply_fix=0 RULE_TEXT="$old" rp_check_pr_ship_and_review_rule the-hcma/example-repo
+    printf "quiet_queued=[%s]\n" "$queued"
+    rp_suggest=1 rp_apply_fix=1 RULE_TEXT="$current" rp_check_pr_ship_and_review_rule the-hcma/example-repo
+    printf "current_queued=[%s]\n" "$queued"
+  ' bash "$lib" 2>&1
+)"
+assert_contains 'a valid rule without the policy prints exactly one SUGGEST under --suggest' "$flaky_out" 'suggest_count=1'
+assert_contains 'and --apply-fix queues the refresh from the template' "$flaky_out" 'apply_queued=[ sync-pr-ship-flaky-policy]'
+assert_contains 'and without --suggest or --apply-fix it says and queues nothing' "$flaky_out" 'quiet_queued=[]'
+assert_contains 'and a rule that has the policy queues nothing' "$flaky_out" 'current_queued=[]'
+assert_not_contains 'and nothing is a FAIL' "$flaky_out" 'FAIL'
+
+printf '\n=== unit: a valid older gh-stack pr-ship rule is refreshed from the canonical template (#864) ===\n'
+refresh_out="$(
+  bash -c '
+    set -uo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    rp_suggest=1
+    rp_apply_fix=1
+    queued=""
+    marker_gh_stack=gh-stack
+    rp_fetch_github_text_file() {
+      case "$2" in
+        .github/stacking-tool) printf "%s\n" "$marker_gh_stack" ;;
+        .agents/rules/pr-ship-and-review.md) printf "%s" "$PR_SHIP_TEXT" ;;
+        *) printf "" ;;
+      esac
+    }
+    rp_queue_org_agents_rule_pair() { queued+=" $6"; }
+    rp_pr_ship_and_review_shim_content_for_apply_fix() { printf shim; }
+    rp_log_check_ok() { :; }
+    rp_log_check_fail() { printf "FAIL:%s\n" "$2"; }
+    rp_log_suggest() { printf "SUGGEST:%s\n" "$1"; }
+    stale="$(rp_pr_ship_and_review_rule_template)"$'"'"'\n'"'"'"git add -A && git commit -m x"
+    PR_SHIP_TEXT="$stale" rp_check_stacking_docs_consistency the-hcma/example-repo >/dev/null 2>&1 || true
+    printf "stale_queued=[%s]\n" "$queued"
+    queued=""
+    mixed="$(rp_pr_ship_and_review_rule_template)"$'"'"'\n'"'"'"gt create s/t -m x"$'"'"'\n'"'"'"gh stack submit --auto"
+    PR_SHIP_TEXT="$mixed" rp_check_stacking_docs_consistency the-hcma/example-repo >/dev/null 2>&1 || true
+    printf "mixed_queued=[%s]\n" "$queued"
+    queued=""
+    PR_SHIP_TEXT="$(rp_pr_ship_and_review_rule_template)" rp_check_stacking_docs_consistency the-hcma/example-repo >/dev/null 2>&1 || true
+    printf "current_queued=[%s]\n" "$queued"
+    PR_SHIP_TEXT="$stale" rp_check_stacking_docs_consistency the-hcma/example-repo 2>&1 | grep -c "^FAIL:" || true
+  ' bash "$lib" 2>&1
+)"
+assert_contains 'a stale gh-stack pr-ship rule with git add -A is queued for refresh' "$refresh_out" 'stale_queued=[ refresh-pr-ship-template]'
+assert_contains 'a pr-ship rule that mixes live gt and gh stack lines is queued for refresh' "$refresh_out" 'mixed_queued=[ refresh-pr-ship-template]'
+assert_contains 'an up-to-date gh-stack pr-ship rule queues nothing' "$refresh_out" 'current_queued=[]'
+assert_contains 'a stale gh-stack pr-ship rule is a suggestion, not a failure' "$refresh_out" $'\n0'
+
+canonical_pr_ship_hint="$(bash -c 'source "$1"; rp_docs_prescribe_gh_stack_without_graphite "$(rp_pr_ship_and_review_rule_template)" && echo hint' bash "$lib" 2>&1 || true)"
+if [[ "$canonical_pr_ship_hint" == *hint ]]; then
+  printf '[PASS] a graphite-marker repo on the canonical gh-stack template still gets the migration hint\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] a graphite-marker repo on the canonical gh-stack template still gets the migration hint (%s)\n' "$canonical_pr_ship_hint"
+  fail=$(( fail + 1 ))
+fi
+retired_but_gt_hint="$(bash -c 'source "$1"; rp_docs_prescribe_gh_stack_without_graphite "$(printf "%s\n" "Graphite is retired, but run gt submit for now." "Graphite is refused; use gt checkout to look around." "gh stack init x")" && echo hint' bash "$lib" 2>&1 || true)"
+if [[ "$retired_but_gt_hint" == *hint ]]; then
+  printf '[FAIL] a line that says Graphite is retired but still runs gt submit counts as Graphite guidance\n'
+  fail=$(( fail + 1 ))
+else
+  printf '[PASS] a line that says Graphite is retired but still runs gt submit counts as Graphite guidance\n'
+  pass=$(( pass + 1 ))
+fi
+lib_text="$(<"$lib")"
+if grep -qF 'restore a gt create' <<<"$lib_text" || grep -qF 'restore Graphite/gt guidance' <<<"$lib_text"; then
+  printf '[FAIL] the graphite-marker suggestions never tell a repo to restore Graphite guidance\n'
+  fail=$(( fail + 1 ))
+elif [[ "$(grep -cF 'marker is graphite, which is retired' <<<"$lib_text")" == 2 ]]; then
+  printf '[PASS] the graphite-marker suggestions for pr-ship and AGENTS.md both say to flip the marker to gh-stack\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] the graphite-marker suggestions for pr-ship and AGENTS.md both say to flip the marker to gh-stack\n'
+  fail=$(( fail + 1 ))
+fi
+if grep -qF "the PR's worktree" <<<"$tpl_ship"; then
+  printf "[FAIL] pr-ship no longer says the PR's worktree for merge-stack\n"
+  fail=$(( fail + 1 ))
+else
+  printf "[PASS] pr-ship no longer says the PR's worktree for merge-stack\n"
+  pass=$(( pass + 1 ))
 fi
 
 printf '\n=== unit: graphite marker with required_signatures fails (#772) ===\n'
@@ -534,7 +702,7 @@ if [[ "$exit_code" -ne 0 ]] \
   && grep -qF 'Graphite-only gt create/gt submit' <<<"$output" \
   && grep -qF 'AGENTS.md still prescribes Graphite' <<<"$output" \
   && grep -qF 'root GRAPHITE.md still present' <<<"$output" \
-  && grep -qF 'replace .agents/rules/pr-ship-and-review.md with the marker-aware template' <<<"$output" \
+  && grep -qF 'replace .agents/rules/pr-ship-and-review.md with the gh-stack template' <<<"$output" \
   && grep -qF 'delete GRAPHITE.md' <<<"$output"; then
   printf '[PASS] stacking docs: gh-stack marker fails on Graphite leftover docs\n'
   pass=$(( pass + 1 ))
@@ -1193,6 +1361,7 @@ probe_out="$(
     if rp_repo_has_release_please "$slug"; then echo "error-is-not-exists"; exit 1; fi
     # An API error must not make protect-main "required" (that path can write a ruleset): unknown -> 2.
     rp_repo_has_merge_it_label() { return 1; }
+    rp_repo_merge_it_label_check() { return 1; }
     rp_repo_uses_github_merge_queue() { return 1; }
     rc=0; rp_repo_requires_protect_main_ruleset the-hcma/repository-helpers || rc=$?
     [[ "$rc" == 2 ]] || { printf "requires-on-error: rc=%s\n" "$rc"; exit 1; }
@@ -1321,6 +1490,306 @@ if [[ "$probe_out" == 'ok' ]]; then
   pass=$(( pass + 1 ))
 else
   printf '[FAIL] path probe API errors (%s)\n' "$probe_out"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== static: coderabbit-skills check and apply-fix wiring (repository-helpers#860) ===\n'
+# shellcheck disable=SC2016  # static assert matches literal source text
+if grep -qF 'rp_check_coderabbit_skills' "$lib" \
+  && grep -qF "'coderabbit-skills-rule' 'coderabbit-skills agents rule + Cursor shim'" "$lib" \
+  && grep -qF 'rp_queue_org_agents_rule_pair' "$lib" \
+  && grep -qF 'rp_coderabbit_skills_rule_template' "$lib" \
+  && grep -qF 'rp_coderabbit_skills_rule_content_for_apply_fix' "$lib" \
+  && grep -qF 'rp_coderabbit_skills_rule_is_valid' "$lib" \
+  && grep -qF '@@CODERABBIT_SKILLS_RULE_URL@@' "$lib" \
+  && grep -qF 'repo-practices-cursor/coderabbit-skills.mdc' "$lib" \
+  && grep -qF 'if ! rp_check_coderabbit_skills "$slug"; then' "$lib" \
+  && grep -qF 'if ! rp_check_coderabbit_config "$slug"; then' "$lib"; then
+  printf '[PASS] coderabbit-skills: lint check, apply-fix wiring, and dispatch present\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] coderabbit-skills: missing lint/apply-fix/dispatch wiring\n'
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: coderabbit-skills rule validator ===\n'
+crs_out="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    # The canonical rule text the consumer checks compare against is stubbed for the whole unit, so no case here
+    # depends on which clone is checked out or makes a real network call.
+    canonical_file="$2"
+    rp_fetch_org_rule_text() {
+      local -n _t="$4"
+      local -n _e="$5"
+      _t="$(cat "$canonical_file")"
+      _e=0
+    }
+    template="$(rp_coderabbit_skills_rule_template)"
+    dogfood="$(cat "$2")"
+    if [[ "$template" == "$dogfood" ]]; then
+      printf "template_is_a_copy_of_dogfood\n"; exit 1
+    fi
+    if ! rp_coderabbit_skills_rule_is_valid "$template" "the-hcma/some-consumer"; then
+      printf "consumer_template_rejected\n"; exit 1
+    fi
+    if ! rp_coderabbit_skills_rule_is_valid "$dogfood" "the-hcma/repository-helpers"; then
+      printf "dogfood_rejected\n"; exit 1
+    fi
+    crumb="coderabbit-skills-canonical: https://github.com/the-hcma/repository-helpers/blob/main/.agents/rules/coderabbit-skills.md"
+    body() { printf -- "---\nalwaysApply: true\n---\n%s\n%s\n" "$1" "$crumb"; }
+    if rp_coderabbit_skills_rule_is_valid "$(printf -- "---\nalwaysApply: false\n---\nInstall with coderabbit skills. Never pass --use-credits.\n%s\n" "$crumb")" "the-hcma/x"; then
+      printf "not_alwaysApply_accepted\n"; exit 1
+    fi
+    if rp_coderabbit_skills_rule_is_valid "$(body "Never pass --use-credits.")" "the-hcma/x"; then
+      printf "missing_coderabbit_skills_accepted\n"; exit 1
+    fi
+    if rp_coderabbit_skills_rule_is_valid "$(body "Install with coderabbit skills.")" "the-hcma/x"; then
+      printf "missing_no_credits_accepted\n"; exit 1
+    fi
+    if rp_coderabbit_skills_rule_is_valid "$(body "Install with coderabbit skills. You may pass --use-credits when the allowance runs out.")" "the-hcma/x"; then
+      printf "credits_permitted_accepted\n"; exit 1
+    fi
+    if ! rp_coderabbit_skills_rule_is_valid "$(body "Install with coderabbit skills. Never pass --use-credits.")" "the-hcma/x"; then
+      printf "strict_phrasing_rejected\n"; exit 1
+    fi
+    if rp_coderabbit_skills_rule_is_valid "$(printf -- "---\nalwaysApply: true\n---\nInstall with coderabbit skills. Never pass --use-credits.\n")" "the-hcma/consumer-x"; then
+      printf "consumer_missing_breadcrumb_accepted\n"; exit 1
+    fi
+    # A negated permission is still a prohibition, so a compliant rule must stay valid.
+    if ! rp_coderabbit_skills_rule_is_valid "$(body "Install with coderabbit skills. Never pass --use-credits. You may not use --use-credits.")" "the-hcma/x"; then
+      printf "negated_permission_rejected\n"; exit 1
+    fi
+    # The unrendered consumer template (placeholder still present) is not a usable breadcrumb.
+    raw="$(cat "$3")"
+    if rp_coderabbit_skills_rule_is_valid "$raw" "the-hcma/consumer-x"; then
+      printf "unrendered_template_accepted\n"; exit 1
+    fi
+    # A marker without a resolved canonical URL is not enough for a consumer.
+    if rp_coderabbit_skills_rule_is_valid "$(printf -- "---\nalwaysApply: true\n---\nInstall with coderabbit skills. Never pass --use-credits.\n<!-- coderabbit-skills-canonical: http://x -->\n")" "the-hcma/consumer-x"; then
+      printf "marker_without_url_accepted\n"; exit 1
+    fi
+    # A canonical URL under another owner is not the org rule.
+    other="$(sed 's#github.com/the-hcma/#github.com/another-owner/#' "$3")"
+    other="${other//@@CODERABBIT_SKILLS_RULE_URL@@/https://github.com/another-owner/repository-helpers/blob/main/.agents/rules/coderabbit-skills.md}"
+    if rp_coderabbit_skills_rule_is_valid "$other" "the-hcma/consumer-x"; then
+      printf "other_owner_url_accepted\n"; exit 1
+    fi
+    # A consumer that pastes the whole canonical rule is a copy, not a breadcrumb, even with a valid blob URL
+    # added.
+    pasted="$(printf "%s\n%s\n" "$dogfood" "$crumb")"
+    if rp_coderabbit_skills_rule_is_valid "$pasted" "the-hcma/consumer-x"; then
+      printf "pasted_canonical_with_url_accepted\n"; exit 1
+    fi
+    if rp_coderabbit_skills_rule_is_valid "$dogfood" "the-hcma/consumer-x"; then
+      printf "pasted_canonical_accepted\n"; exit 1
+    fi
+    if ! rp_coderabbit_skills_rule_is_valid "$template" "the-hcma/consumer-x"; then
+      printf "template_rejected_when_canonical_is_readable\n"; exit 1
+    fi
+    printf "ok\n"
+  ' bash "$lib" "${rh_root}/.agents/rules/coderabbit-skills.md" "${rh_root}/scripts/lib/repo-practices-agents/rules/coderabbit-skills.md"
+)" || crs_out="fail:${crs_out}"
+if [[ "$crs_out" == 'ok' ]]; then
+  printf '[PASS] coderabbit-skills: validator accepts template + dogfood; rejects copy / not-alwaysApply / missing skills mention / missing or permitted credits / consumer missing a resolved breadcrumb URL; keeps a negated permission valid\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] coderabbit-skills: validator wrong (%s)\n' "$crs_out"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: coderabbit-skills apply-fix content for a consumer ===\n'
+crs_fix_out="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    rule="$(rp_coderabbit_skills_rule_content_for_apply_fix "the-hcma/some-consumer")"
+    shim="$(rp_coderabbit_skills_shim_content_for_apply_fix "the-hcma/some-consumer")"
+    if [[ "$rule" == *@@CODERABBIT_SKILLS_RULE_URL@@* ]]; then
+      printf "placeholder_left_in_rule\n"; exit 1
+    fi
+    if [[ "$rule" != *"github.com/the-hcma/repository-helpers/blob/main/.agents/rules/coderabbit-skills.md"* ]]; then
+      printf "rule_has_no_canonical_url\n"; exit 1
+    fi
+    if [[ "$rule" != "$(rp_coderabbit_skills_rule_template)" ]]; then
+      printf "rule_is_not_the_rendered_template\n"; exit 1
+    fi
+    if [[ "$shim" != "$(rp_coderabbit_skills_shim_template)" ]]; then
+      printf "shim_is_not_the_shim_template\n"; exit 1
+    fi
+    if [[ "$shim" != *".agents/rules/coderabbit-skills.md"* ]]; then
+      printf "shim_does_not_point_at_the_rule\n"; exit 1
+    fi
+    printf "ok\n"
+  ' bash "$lib" 2>&1
+)" || crs_fix_out="fail:${crs_fix_out}"
+if [[ "$crs_fix_out" == 'ok' ]]; then
+  printf '[PASS] coderabbit-skills: apply-fix gives a consumer the rendered breadcrumb rule and the shim, with no placeholder left\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] coderabbit-skills: apply-fix content wrong (%s)\n' "$crs_fix_out"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: a valid consumer rule is not mistaken for a copy when no local clone resolves ===\n'
+crs_nolocal="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    # shellcheck disable=SC1091
+    source "$2"
+    grl_test_stacking_tool_fixtures_init
+    mock_rule() {
+      grl_test_gh_mock_stacking_tool "api repos/$1/contents/.agents/rules/coderabbit-skills.md" | jq --raw-output ".content" | base64 --decode
+    }
+    canonical="$(mock_rule the-hcma/repository-helpers)"
+    consumer="$(mock_rule the-hcma/some-consumer)"
+    if [[ "$canonical" == "$consumer" ]]; then
+      printf "mock_canonical_equals_consumer\n"; exit 1
+    fi
+    # No clone resolves: the canonical text then comes from the (mocked) API, as in the CI audit of a consumer.
+    rp_resolve_local_repo_dir() { return 1; }
+    rp_fetch_github_text_file() { mock_rule "$1"; }
+    rp_repo_short_name() { printf "some-consumer\n"; }
+    if ! rp_coderabbit_skills_rule_is_valid "$consumer" "the-hcma/some-consumer"; then
+      printf "valid_consumer_rejected_as_copy\n"; exit 1
+    fi
+    printf "ok\n"
+  ' bash "$lib" "${script_dir}/lib/github-repo-lint-ci-mocks" 2>&1
+)" || crs_nolocal="fail:${crs_nolocal}"
+if [[ "$crs_nolocal" == 'ok' ]]; then
+  printf '[PASS] coderabbit-skills: a valid consumer rule passes when the canonical text comes from the API, not a clone\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] coderabbit-skills: consumer rule mishandled without a local clone (%s)\n' "$crs_nolocal"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: coderabbit-skills rule — missing SUGGESTs, only --new-repo FAILs a missing rule ===\n'
+crs_suggest="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    rp_apply_fix=0
+    rp_repo_short_name() { printf "some-consumer\n"; }
+    rp_log_check_fail() { printf "CHECK_FAIL:%s\n" "$2" >&2; }
+    rp_log_check_ok() { :; }
+    rp_log_suggest() { printf "SUGGEST:%s\n" "$1" >&2; }
+    rp_log_warn() { :; }
+    rp_github_url() { printf "u\n"; }
+    invalid="$(printf -- "---\nalwaysApply: true\n---\nno skills mention here\n")"
+
+    run() { local e=0; rp_check_coderabbit_skills "the-hcma/some-consumer" 2>&1 || e=$?; printf "rc=%s\n" "$e"; }
+
+    printf -- "--- routine, missing ---\n"
+    rp_suggest=1; rp_strict_onboarding=0; rp_new_repo=0
+    rp_fetch_github_text_file() { return 1; }
+    run
+    printf -- "--- strict, missing ---\n"
+    rp_strict_onboarding=1; rp_new_repo=0
+    run
+    printf -- "--- new-repo, missing ---\n"
+    rp_strict_onboarding=0; rp_new_repo=1
+    run
+    printf -- "--- strict, invalid rule ---\n"
+    rp_strict_onboarding=1; rp_new_repo=0
+    eval "rp_fetch_github_text_file() { printf %s \"\$invalid\"; }"
+    run
+  ' bash "$lib"
+)"
+if [[ "$(grep -c 'rc=0' <<<"$crs_suggest")" == 2 ]] \
+  && [[ "$(grep -c 'rc=1' <<<"$crs_suggest")" == 2 ]] \
+  && grep -qF 'SUGGEST:the-hcma/some-consumer: add .agents/rules/coderabbit-skills.md + .cursor/rules/coderabbit-skills.mdc' <<<"$crs_suggest" \
+  && grep -qF 'CHECK_FAIL:coderabbit-skills agents rule (.agents/rules/coderabbit-skills.md)' <<<"$crs_suggest" \
+  && grep -qF 'CHECK_FAIL:coderabbit-skills rule must be alwaysApply' <<<"$crs_suggest"; then
+  printf '[PASS] coderabbit-skills: routine/strict missing SUGGEST-only (rc 0); --new-repo missing + strict invalid FAIL (rc 1)\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] coderabbit-skills: rollout ratchet wrong\n%s\n' "$crs_suggest"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== unit: .coderabbit.yaml check is advisory and never fails ===\n'
+crc_out="$(
+  bash -c '
+    set -euo pipefail
+    # shellcheck disable=SC1091
+    source "$1"
+    rp_apply_fix=0; rp_suggest=1; rp_strict_onboarding=1; rp_new_repo=1
+    rp_log_check_ok() { printf "OK:%s\n" "$2" >&2; }
+    rp_log_suggest() { printf "SUGGEST:%s\n" "$1" >&2; }
+    rp_log_warn() { printf "WARN:%s\n" "$1" >&2; }
+    rp_log_check_fail() { printf "CHECK_FAIL:%s\n" "$2" >&2; }
+    rp_github_url() { printf "u\n"; }
+    run() { local e=0; rp_check_coderabbit_config "the-hcma/some-consumer" 2>&1 || e=$?; printf "rc=%s\n" "$e"; }
+
+    printf -- "--- present ---\n"
+    rp_fetch_github_text_file() { printf "reviews: {}\n"; }
+    run
+    printf -- "--- missing ---\n"
+    rp_fetch_github_text_file() { return 1; }
+    run
+    printf -- "--- api error, suggest ---\n"
+    rp_fetch_github_text_file() { return 2; }
+    run
+    printf -- "--- api error, routine ---\n"
+    rp_suggest=0
+    run
+  ' bash "$lib"
+)"
+if [[ "$(grep -c 'rc=0' <<<"$crc_out")" == 4 ]] \
+  && ! grep -qF 'CHECK_FAIL' <<<"$crc_out" \
+  && grep -qF 'OK:.coderabbit.yaml present' <<<"$crc_out" \
+  && grep -qF 'SUGGEST:the-hcma/some-consumer: add .coderabbit.yaml' <<<"$crc_out" \
+  && grep -qF 'SUGGEST:the-hcma/some-consumer: retry the .coderabbit.yaml check' <<<"$crc_out" \
+  && grep -qF 'WARN:the-hcma/some-consumer: could not read .coderabbit.yaml' <<<"$crc_out"; then
+  printf '[PASS] .coderabbit.yaml: present is OK, missing SUGGESTs, API error SUGGEST/WARN, rc 0 even under --new-repo\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] .coderabbit.yaml: advisory check wrong\n%s\n' "$crc_out"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== static: consumer coderabbit-skills agents template is a thin breadcrumb ===\n'
+crs_agents_tmpl="${rh_root}/scripts/lib/repo-practices-agents/rules/coderabbit-skills.md"
+crs_shim_tmpl="${rh_root}/scripts/lib/repo-practices-cursor/coderabbit-skills.mdc"
+crs_local_agents="${rh_root}/.agents/rules/coderabbit-skills.md"
+crs_local_shim="${rh_root}/.cursor/rules/coderabbit-skills.mdc"
+if [[ -f "$crs_agents_tmpl" ]] && [[ -f "$crs_shim_tmpl" ]] \
+  && [[ -f "$crs_local_agents" ]] && [[ -f "$crs_local_shim" ]] \
+  && grep -qiE 'alwaysApply:[[:space:]]*true' "$crs_agents_tmpl" \
+  && grep -qF 'coderabbit skills' "$crs_agents_tmpl" \
+  && grep -qF -- '--use-credits' "$crs_agents_tmpl" \
+  && grep -qF '@@CODERABBIT_SKILLS_RULE_URL@@' "$crs_agents_tmpl" \
+  && grep -qF 'coderabbit-skills-canonical:' "$crs_agents_tmpl" \
+  && ! grep -qF '@@CODERABBIT_SKILLS_RULE_URL@@' "$crs_local_agents" \
+  && [[ "$(grep -cve '^[[:space:]]*$' "$crs_agents_tmpl")" -le 16 ]] \
+  && grep -qF 'agents-rule-shim: coderabbit-skills' "$crs_shim_tmpl" \
+  && grep -qF 'agents-rule-shim: coderabbit-skills' "$crs_local_shim"; then
+  printf '[PASS] consumer coderabbit-skills template: thin breadcrumb agents body + Cursor shim\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] consumer coderabbit-skills template: missing, over-copied, or not a breadcrumb\n'
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== static: the consumer template makes the canonical policy mandatory and says where its paths live ===\n'
+crs_tmpl_text="$(cat "$crs_agents_tmpl")"
+if [[ "$crs_tmpl_text" == *'Read the full policy before using any CodeRabbit skill'* ]] \
+  && [[ "$crs_tmpl_text" == *'user-approval requirement for'* ]] \
+  && [[ "$crs_tmpl_text" == *'scripts/dev/post-pr-submission-checks'* ]] \
+  && [[ "$crs_tmpl_text" == *'REPOSITORY_HELPERS_DIR'* ]] \
+  && [[ "$crs_tmpl_text" == *'scripts/dev/coderabbit-cli-review'* ]] \
+  && [[ "$crs_tmpl_text" == *'not in this repository'* ]]; then
+  printf '[PASS] the consumer template requires reading the policy and names the repository-helpers checkout for its paths\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] the consumer template does not require reading the policy or does not say where its paths live\n'
   fail=$(( fail + 1 ))
 fi
 

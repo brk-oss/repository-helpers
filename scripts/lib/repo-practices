@@ -74,6 +74,8 @@ source "${rp_lib_dir}/secret-audit"
 
 # shellcheck source=scripts/lib/agent-review-reviewers
 source "${rp_lib_dir}/agent-review-reviewers"
+# shellcheck source=scripts/lib/agent-review-max-rounds
+source "${rp_lib_dir}/agent-review-max-rounds"
 
 rp_runner_last_stdout() {
   local uuid
@@ -108,6 +110,34 @@ rp_log_gh_api_fail() {
     detail='gh api request failed'
   fi
   rp_log_fail "${slug}: ${context} (GitHub API: ${detail})"
+}
+
+# rp_last_api_error_is_plan_limit
+# True when the most recent gh api failure is GitHub's plan limit (HTTP 403 "Upgrade to GitHub
+# Pro or make this repository public ..."): a private repository on a plan without rulesets or
+# branch protection. No retry can fix it, so callers report "unavailable", not a failure (#889).
+# A 403 with any other message (a missing token scope, say) is not a plan limit.
+rp_last_api_error_is_plan_limit() {
+  local uuid stderr_text line
+
+  uuid="$(runner_last_id)"
+  [[ -n "$uuid" ]] || return 1
+  stderr_text="$(runner_read "$uuid" stderr 2>/dev/null || true)"
+  # Any line: the throttled executor can print a NOTE line before gh's own error line.
+  while IFS= read -r line; do
+    if [[ "$line" == *'Upgrade to GitHub Pro'* && "$line" == *'HTTP 403'* ]]; then
+      return 0
+    fi
+  done <<<"$stderr_text"
+  return 1
+}
+
+# rp_log_plan_skip <slug> <what>
+# Informational only: does not set the exit status and is not a failure in the compact report,
+# but is always printed so a skipped baseline check stays visible.
+rp_log_plan_skip() {
+  # Printed in compact mode too: a skipped baseline check must stay visible (strict onboarding).
+  printf 'SKIP: %s: %s unavailable on this plan (private repository without GitHub Pro)\n' "$1" "$2" >&2
 }
 
 # rp_runner_exec_stdout <label> -- <cmd> [args…]
@@ -305,7 +335,7 @@ Audits GitHub conventions for org repositories:
     - top-level license file
     - copyright notice
     - CODEOWNERS with a repository-wide owner rule
-    - .agents/rules/*.md + .cursor/rules/*.mdc shims (git-commit-identity, no-secret-exposure, pr-ship, pre-pr-checks, read-agents-and-rules, remote-timeouts-retries, repo-practices-after-config-change, github-api-throttle, github-content-formatting, stacking-tool)
+    - .agents/rules/*.md + .cursor/rules/*.mdc shims (git-commit-identity, no-secret-exposure, pr-ship, pre-pr-checks, read-agents-and-rules, remote-timeouts-retries, repo-practices-after-config-change, github-api-throttle, github-content-formatting, coderabbit-skills, stacking-tool)
     - agent-bootstrap: AGENTS.md at repo root + CLAUDE.md (@AGENTS.md import or symlink) + .github/copilot-instructions.md shim
     - .gitignore must not ignore .cursor/rules/, .agents/rules/, .agents/skills/, or the agent-bootstrap shims
     - .github/stacking-tool (graphite|gh-stack) + stacking-tool agents rule + Cursor shim
@@ -1249,29 +1279,6 @@ rp_pr_ship_and_review_shim_template() {
   rp_runner_exec_stdout "repo-practices cat pr-ship shim template" -- cat "$path"
 }
 
-# Render the consumer pr-ship template with the active submit backend matching
-# the stacking-tool marker. The on-disk template is Graphite-first (org default);
-# gh-stack repos get gt create/submit commented and gh stack lines uncommented
-# so apply-fix does not reinstall a Graphite-only snippet.
-rp_pr_ship_and_review_rule_template_for_marker() {
-  local -r marker="$1"
-  local text tmp result exit_code=0
-
-  text="$(rp_pr_ship_and_review_rule_template)"
-  if [[ "$marker" != "$stacking_tool_value_gh_stack" ]]; then
-    printf '%s\n' "$text"
-    return 0
-  fi
-  tmp="$(mktemp)"
-  printf '%s\n' "$text" >"$tmp"
-  result="$(runner_exec_stdout "repo-practices pr-ship gh-stack marker" -- sed -E -e 's/^(gt create )/# \1/' -e 's/^(gt submit )/# \1/' -e 's/^# (gh stack )/\1/' -e 's/^# (git add -A)/\1/' "$tmp")" || exit_code=$?
-  rm -f "$tmp"
-  if (( exit_code != 0 )); then
-    rp_die "internal error: pr-ship gh-stack template sed failed"
-  fi
-  printf '%s\n' "$result"
-}
-
 # Resolve graphite|gh-stack for apply-fix: GitHub marker is authoritative; local
 # clone marker only when remote is absent. Exit 2 on GitHub API error.
 rp_pr_ship_stacking_marker_for_slug() {
@@ -1310,7 +1317,6 @@ rp_pr_ship_stacking_marker_for_slug() {
 
 rp_pr_ship_and_review_rule_content_for_apply_fix() {
   local slug="$1"
-  local marker="${2:-}"
   local repo_dir local_path
 
   if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" ]]; then
@@ -1323,14 +1329,7 @@ rp_pr_ship_and_review_rule_content_for_apply_fix() {
       fi
     fi
   fi
-  if [[ -z "$marker" ]]; then
-    local marker_ec=0
-    marker="$(rp_pr_ship_stacking_marker_for_slug "$slug")" || marker_ec=$?
-    if (( marker_ec == 2 )); then
-      rp_die "could not read ${stacking_tool_marker_relpath} for ${slug} (GitHub API error)"
-    fi
-  fi
-  rp_pr_ship_and_review_rule_template_for_marker "$marker"
+  rp_pr_ship_and_review_rule_template
 }
 
 rp_pr_ship_and_review_shim_content_for_apply_fix() {
@@ -1381,6 +1380,14 @@ rp_pr_ship_and_review_rule_is_valid() {
     <<<"$text"
 }
 
+# rp_pr_ship_and_review_rule_has_flaky_policy <rule text>
+# True when the rule carries the flaky-test policy (#884): it names CI_FLAKE_DETECTED. A rule that predates the
+# policy is only a SUGGEST during the rollout (a FAIL would turn every consumer repo red at once, and this repo's own
+# CI with them); the sync is `--apply-fix`.
+rp_pr_ship_and_review_rule_has_flaky_policy() {
+  grep -qF 'CI_FLAKE_DETECTED' <<<"$1"
+}
+
 rp_check_pr_ship_and_review_rule() {
   local slug="$1"
   local agents_text shim_text
@@ -1424,7 +1431,26 @@ rp_check_pr_ship_and_review_rule() {
     "$agents_ok" 0 "$invalid_msg" \
     rp_pr_ship_and_review_rule_content_for_apply_fix \
     rp_pr_ship_and_review_shim_content_for_apply_fix \
-    'pr-ship-and-review' 'pr-ship-and-review agents rule + Cursor shim'
+    'pr-ship-and-review' 'pr-ship-and-review agents rule + Cursor shim' \
+    || return $?
+  if [[ "$agents_ok" -eq 1 ]] \
+    && ! rp_pr_ship_and_review_rule_has_flaky_policy "$agents_text"; then
+    # Valid but older: --apply-fix queues the refresh from the template (the dual-path outcome above queues nothing
+    # for a valid rule), and --suggest says so.
+    if [[ "$rp_apply_fix" -eq 1 ]]; then
+      rp_queue_org_agents_rule_pair "$slug" \
+        "$rp_pr_ship_and_review_agents_path" "$rp_pr_ship_and_review_rule_path" \
+        "$(rp_pr_ship_and_review_rule_content_for_apply_fix "$slug")" \
+        "$(rp_pr_ship_and_review_shim_content_for_apply_fix "$slug")" \
+        'sync-pr-ship-flaky-policy' \
+        'chore: add the flaky-test policy to the pr-ship rule'
+    fi
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest \
+        "${slug}: pr-ship-and-review rule lacks the flaky-test policy (CI_FLAKE_DETECTED: flakes are fixed, never accepted); refresh it with --apply-fix (scripts/lib/repo-practices-agents/rules/pr-ship-and-review.md) — repo-specific edits are overwritten (repository-helpers#884)"
+    fi
+  fi
+  return 0
 }
 
 readonly rp_stacking_tool_agents_path='.agents/rules/stacking-tool.md'
@@ -1528,6 +1554,17 @@ rp_stacking_tool_rule_is_valid() {
     <<<"$text"
 }
 
+# True when a missing, stale or unreadable intake entry FAILS the audit: under --new-repo /
+# --strict-onboarding, unless GITHUB_REPO_LINT_INTAKE_ADVISORY=1. The ledger is host-local state kept
+# on the enforcer host, so a developer-host gate (pre-pr-checks sets this) reports it as a SUGGEST
+# instead of failing a diff for a ledger it never changed (repository-helpers#874).
+rp_secret_audit_intake_enforced() {
+  if [[ "${GITHUB_REPO_LINT_INTAKE_ADVISORY:-0}" == 1 ]]; then
+    return 1
+  fi
+  [[ "$rp_strict_onboarding" -eq 1 || "$rp_new_repo" -eq 1 ]]
+}
+
 # Checks the host-local secret-audit intake ledger for a clean TruffleHog deep
 # scan of this repo (#509 / #573). The ledger lives under ~/scratch — it is NOT a
 # git file and is NOT fetched from GitHub — so this check is meaningful only where
@@ -1538,6 +1575,8 @@ rp_stacking_tool_rule_is_valid() {
 #   no entry for repo      -> FAIL under --new-repo / --strict-onboarding (#575); else SUGGEST
 #   entry stale/invalid    -> FAIL under --new-repo / --strict-onboarding; else SUGGEST
 #   entry fresh + valid    -> OK
+#
+# GITHUB_REPO_LINT_INTAKE_ADVISORY=1 turns every FAIL above into a SUGGEST (pre-pr-checks, #874).
 rp_check_secret_audit_intake() {
   local slug="$1"
   local entry_text entry_rc validation_rc repo_fail=0 ledger
@@ -1560,7 +1599,7 @@ rp_check_secret_audit_intake() {
   if (( entry_rc == 3 )); then
     # Ledger present but not parseable — strict/new-repo cannot pass on unreadable
     # audit evidence.
-    if [[ "$rp_strict_onboarding" -eq 1 || "$rp_new_repo" -eq 1 ]]; then
+    if rp_secret_audit_intake_enforced; then
       repo_fail=1
       rp_log_check_fail "$slug" \
         "secret-audit intake ledger is corrupt (${ledger})" \
@@ -1575,7 +1614,7 @@ rp_check_secret_audit_intake() {
   fi
 
   if (( entry_rc == 2 )); then
-    if [[ "$rp_strict_onboarding" -eq 1 || "$rp_new_repo" -eq 1 ]]; then
+    if rp_secret_audit_intake_enforced; then
       repo_fail=1
       rp_log_check_fail "$slug" \
         'secret-audit intake (no ledger entry — run a clean TruffleHog deep scan)' \
@@ -1594,7 +1633,7 @@ rp_check_secret_audit_intake() {
   validation_rc=0
   secret_audit_validate_intake_entry "$entry_text" || validation_rc=$?
   if (( validation_rc != 0 )); then
-    if [[ "$rp_strict_onboarding" -eq 1 || "$rp_new_repo" -eq 1 ]]; then
+    if rp_secret_audit_intake_enforced; then
       repo_fail=1
       rp_log_check_fail "$slug" \
         'secret-audit intake entry invalid or stale' \
@@ -1694,8 +1733,12 @@ rp_check_stacking_tool() {
         sig_fetch_exit=0
         sig_ruleset_json="$(rp_fetch_protect_main_ruleset "$slug")" || sig_fetch_exit=$?
         if (( sig_fetch_exit == 2 )); then
-          rp_log_gh_api_fail "$slug" 'could not read protect-main ruleset for the graphite/signatures check'
-          repo_fail=1
+          if rp_last_api_error_is_plan_limit; then
+            rp_log_plan_skip "$slug" 'graphite/signatures check'
+          else
+            rp_log_gh_api_fail "$slug" 'could not read protect-main ruleset for the graphite/signatures check'
+            repo_fail=1
+          fi
         elif ! rp_validate_graphite_marker_vs_signatures "$slug" "$marker_value" "$sig_ruleset_json"; then
           repo_fail=1
         fi
@@ -1781,6 +1824,7 @@ rp_agents_md_prescribes_graphite_primary_stacking() {
 # Soft inverse for graphite markers: docs prescribe gh-stack usage with no Graphite/gt path.
 rp_docs_prescribe_gh_stack_without_graphite() {
   local -r text="$1"
+  local guidance
 
   # Require command-shaped gh stack usage (negations like "do not use gh stack" do not count).
   if ! rp_text_probe_grep_iE 'repo-practices docs gh-stack usage' \
@@ -1789,12 +1833,16 @@ rp_docs_prescribe_gh_stack_without_graphite() {
     'gh-stack[[:space:]]+(init|add|submit|view|sync|rebase)' "$text"; then
     return 1
   fi
+  # Lines that only say Graphite is retired or refused warn against it; they are not guidance
+  # (the canonical template says so), so a graphite-marker repo on that text still gets the hint.
+  # A line that also runs a gt command (any `gt <word>`, as the bare-gt check below) stays guidance.
+  guidance="$(grep -viE 'retired|refused' <<<"$text" || true)"$'\n'"$(grep -iE '(^|[^[:alnum:]_-])gt[[:space:]]+[[:alpha:]]' <<<"$text" || true)"
   # Clear when Graphite/gt guidance is present (exact create/submit, name, or bare gt <cmd>).
-  if rp_text_probe_grep_iF 'repo-practices docs gt create' 'gt create' "$text" \
-    || rp_text_probe_grep_iF 'repo-practices docs gt submit' 'gt submit' "$text" \
-    || rp_text_probe_grep_iF 'repo-practices docs graphite' 'graphite' "$text" \
+  if rp_text_probe_grep_iF 'repo-practices docs gt create' 'gt create' "$guidance" \
+    || rp_text_probe_grep_iF 'repo-practices docs gt submit' 'gt submit' "$guidance" \
+    || rp_text_probe_grep_iF 'repo-practices docs graphite' 'graphite' "$guidance" \
     || rp_text_probe_grep_iE 'repo-practices docs bare gt cmd' \
-    '(^|[^[:alnum:]_-])gt[[:space:]]+[[:alpha:]]' "$text"; then
+    '(^|[^[:alnum:]_-])gt[[:space:]]+[[:alpha:]]' "$guidance"; then
     return 1
   fi
   return 0
@@ -1805,6 +1853,18 @@ rp_docs_text_without_hash_comments() {
   local -r text="$1"
 
   grep -vE '^[[:space:]]*#[^#]' <<<"$text" || true
+}
+
+# True when a gh-stack pr-ship rule still has text this org's canonical template dropped: a live
+# `git add -A` staging step, the unsourced "keeps it non-interactive" claim (#864), or a live `gt`
+# command line. A rule that mixes `gt` and `gh stack` lines is not "Graphite-only" and a valid older
+# rule passes the rule validity check, so only this refreshes them.
+rp_pr_ship_has_stale_submit_block() {
+  local -r text="$1"
+
+  grep -qE '^[#[:space:]]*git add (-A|--all)' <<<"$text" \
+    || grep -qE '^[[:space:]]*gt[[:space:]]+(create|submit|modify)' <<<"$text" \
+    || grep -qiF 'keeps it non-interactive' <<<"$text"
 }
 
 # True when pr-ship still ships a Graphite-only create/submit snippet (no gh stack usage).
@@ -1899,18 +1959,34 @@ rp_check_stacking_docs_consistency() {
       if [[ "$rp_apply_fix" -eq 1 ]]; then
         rp_queue_org_agents_rule_pair "$slug" \
           "$rp_pr_ship_and_review_agents_path" "$rp_pr_ship_and_review_rule_path" \
-          "$(rp_pr_ship_and_review_rule_content_for_apply_fix "$slug" "$marker_value")" \
+          "$(rp_pr_ship_and_review_rule_content_for_apply_fix "$slug")" \
           "$(rp_pr_ship_and_review_shim_content_for_apply_fix "$slug")" \
           'sync-pr-ship-stacking-docs' \
-          'chore: replace pr-ship rule with marker-aware template'
+          'chore: replace pr-ship rule with the gh-stack template'
       fi
       if [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest \
-          "${slug}: replace .agents/rules/pr-ship-and-review.md with the marker-aware template (scripts/lib/repo-practices-agents/rules/pr-ship-and-review.md) + Cursor shim — repo-specific edits outside the submit block are overwritten"
+          "${slug}: replace .agents/rules/pr-ship-and-review.md with the gh-stack template (scripts/lib/repo-practices-agents/rules/pr-ship-and-review.md) + Cursor shim — repo-specific edits outside the submit block are overwritten"
       fi
     elif [[ -n "$pr_ship_text" ]]; then
       rp_log_check_ok "$slug" 'pr-ship stacking docs match gh-stack marker' \
         "$(rp_github_url "$slug" "/blob/main/${rp_pr_ship_and_review_agents_path}")"
+      # Valid but stale rule: refresh it from the canonical template. SUGGEST-only (no FAIL), so
+      # consumers that have not re-rendered yet do not fail the org-wide audit.
+      if rp_pr_ship_has_stale_submit_block "$pr_ship_text"; then
+        if [[ "$rp_apply_fix" -eq 1 ]]; then
+          rp_queue_org_agents_rule_pair "$slug" \
+            "$rp_pr_ship_and_review_agents_path" "$rp_pr_ship_and_review_rule_path" \
+            "$(rp_pr_ship_and_review_rule_content_for_apply_fix "$slug")" \
+            "$(rp_pr_ship_and_review_shim_content_for_apply_fix "$slug")" \
+            'refresh-pr-ship-template' \
+            'chore: refresh pr-ship rule from the gh-stack template'
+        fi
+        if [[ "$rp_suggest" -eq 1 ]]; then
+          rp_log_suggest \
+            "${slug}: .agents/rules/pr-ship-and-review.md has a live git add -A or an unsourced claim the canonical template dropped; refresh it with --apply-fix (scripts/lib/repo-practices-agents/rules/pr-ship-and-review.md) — repo-specific edits are overwritten"
+        fi
+      fi
     fi
 
     if [[ -n "$agents_text" ]] \
@@ -1946,14 +2022,14 @@ rp_check_stacking_docs_consistency() {
       && rp_docs_prescribe_gh_stack_without_graphite "$pr_ship_text"; then
       if [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest \
-          "${slug}: pr-ship-and-review mentions gh stack only; marker is graphite — restore a gt create/gt submit path or flip .github/stacking-tool"
+          "${slug}: pr-ship-and-review mentions gh stack only; marker is graphite, which is retired — flip .github/stacking-tool to gh-stack (cutover checklist in AGENTS.md)"
       fi
     fi
     if [[ -n "$agents_text" ]] \
       && rp_docs_prescribe_gh_stack_without_graphite "$agents_text"; then
       if [[ "$rp_suggest" -eq 1 ]]; then
         rp_log_suggest \
-          "${slug}: AGENTS.md mentions gh stack only; marker is graphite — restore Graphite/gt guidance or flip .github/stacking-tool"
+          "${slug}: AGENTS.md mentions gh stack only; marker is graphite, which is retired — flip .github/stacking-tool to gh-stack (cutover checklist in AGENTS.md)"
       fi
     fi
     rp_log_check_ok "$slug" 'stacking docs consistency (graphite marker)' \
@@ -3422,6 +3498,193 @@ rp_check_github_api_throttle() {
     'github-api-throttle-rule' 'github-api-throttle agents rule + Cursor shim' || repo_fail=$?
 
   return "$repo_fail"
+}
+
+readonly rp_coderabbit_skills_agents_path='.agents/rules/coderabbit-skills.md'
+readonly rp_coderabbit_skills_rule_path='.cursor/rules/coderabbit-skills.mdc'
+
+rp_coderabbit_skills_rule_url() {
+  rp_github_url "${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}" \
+    "/blob/main/${rp_coderabbit_skills_agents_path}"
+}
+
+# Canonical agents template (URL-substituted). Consumers get the breadcrumb body;
+# this-repo dogfood prefers the local `.agents/rules/` copy.
+rp_coderabbit_skills_rule_template() {
+  local path url
+
+  path="${rp_lib_dir}/repo-practices-agents/rules/coderabbit-skills.md"
+  url="$(rp_coderabbit_skills_rule_url)"
+  if [[ ! -f "$path" ]]; then
+    rp_die "internal error: missing agents rule template: ${path}"
+  fi
+  runner_exec_stdout "repo-practices coderabbit-skills template url" -- \
+    sed -e "s|@@CODERABBIT_SKILLS_RULE_URL@@|${url}|g" "$path"
+}
+
+rp_coderabbit_skills_shim_template() {
+  local path
+
+  path="${rp_lib_dir}/repo-practices-cursor/coderabbit-skills.mdc"
+  if [[ ! -f "$path" ]]; then
+    rp_die "internal error: missing cursor shim template: ${path}"
+  fi
+  rp_runner_exec_stdout "repo-practices cat coderabbit-skills shim template" -- cat "$path"
+}
+
+rp_coderabbit_skills_rule_content_for_apply_fix() {
+  local slug="$1"
+  local repo_dir local_path
+
+  if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" ]]; then
+    repo_dir="$(rp_resolve_local_repo_dir "$slug" || true)"
+    if [[ -n "$repo_dir" ]]; then
+      local_path="${repo_dir}/${rp_coderabbit_skills_agents_path}"
+      if [[ -f "$local_path" ]]; then
+        rp_runner_exec_stdout "repo-practices cat local coderabbit-skills agents" -- \
+          cat "$local_path"
+        return 0
+      fi
+    fi
+  fi
+  rp_coderabbit_skills_rule_template
+}
+
+rp_coderabbit_skills_shim_content_for_apply_fix() {
+  local slug="$1"
+  local repo_dir local_path
+
+  if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" ]]; then
+    repo_dir="$(rp_resolve_local_repo_dir "$slug" || true)"
+    if [[ -n "$repo_dir" ]]; then
+      local_path="${repo_dir}/${rp_coderabbit_skills_rule_path}"
+      if [[ -f "$local_path" ]]; then
+        rp_runner_exec_stdout "repo-practices cat local coderabbit-skills shim" -- \
+          cat "$local_path"
+        return 0
+      fi
+    fi
+  fi
+  rp_coderabbit_skills_shim_template
+}
+
+rp_coderabbit_skills_rule_is_valid() {
+  local -r text="$1"
+  local -r slug="${2:-}"
+  local tmp flat canonical_body candidate_body canonical_text canonical_ec canonical_rest
+
+  if ! rp_text_probe_grep_iE 'repo-practices coderabbit-skills alwaysApply' \
+    '^alwaysApply:[[:space:]]*true([[:space:]]|$)' "$text"; then
+    return 1
+  fi
+  if ! grep -qF 'coderabbit skills' <<<"$text"; then
+    return 1
+  fi
+
+  tmp="$(mktemp)"
+  printf '%s' "$text" >"$tmp"
+  flat="$(runner_exec_stdout "repo-practices coderabbit-skills flatten" -- \
+    paste -sd ' ' "$tmp")"
+  rm -f "$tmp"
+
+  # The credits rule must be a prohibition, and prose that permits credits is rejected.
+  if ! rp_text_probe_grep_iE 'repo-practices coderabbit-skills no-credits directive' \
+    '(never|do not|must not|don.t)[^.]{0,40}--use-credits' "$flat"; then
+    return 1
+  fi
+  if rp_text_probe_grep_iE 'repo-practices coderabbit-skills credits decoy' \
+    '(may|can|feel free to|allowed to|permitted to|optionally)[[:space:]]+(also[[:space:]]+)?(pass|use)[^.]{0,20}--use-credits' \
+    "$flat"; then
+    return 1
+  fi
+
+  if [[ "$(rp_repo_short_name "$slug")" == "$rp_THIS_REPO_NAME" ]]; then
+    return 0
+  fi
+  # Reject a consumer that pasted the full canonical body next to a blob URL instead of carrying the
+  # breadcrumb: compare against the canonical text fetched the same way the formatting rule does (local
+  # dogfood, else the Contents API), and skip the check when that text cannot be read.
+  rp_fetch_org_rule_text "${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}" "$rp_coderabbit_skills_agents_path" \
+    'coderabbit-skills canonical' canonical_text canonical_ec
+  if [[ "$canonical_ec" -eq 0 && -n "$canonical_text" ]]; then
+    canonical_body="${canonical_text%$'\nCanonical rule:'*}"
+    candidate_body="${text%$'\nCanonical rule:'*}"
+    # The whole body (a consumer that pasted it) or the text under the front matter (a consumer that pasted it and
+    # added its own lines, such as the blob URL) is a copy, not a breadcrumb.
+    canonical_rest="${canonical_body#*$'\n---\n'}"
+    if [[ "$candidate_body" == "$canonical_body" ]] \
+      || { [[ -n "${canonical_rest//[[:space:]]/}" ]] && [[ "$candidate_body" == *"${canonical_rest}"* ]]; }; then
+      return 1
+    fi
+  fi
+  # Consumers: a resolved github blob URL to the canonical rule. The breadcrumb marker alone
+  # is not enough, because the unrendered template still carries the placeholder.
+  if grep -qF '@@CODERABBIT_SKILLS_RULE_URL@@' <<<"$text"; then
+    return 1
+  fi
+  grep -qE \
+    'github\.com/'"${rp_DEFAULT_ORG}/${rp_THIS_REPO_NAME}"'/blob/[^/]+/\.agents/rules/coderabbit-skills\.md' \
+    <<<"$text"
+}
+
+# repository-helpers#860 + #637 dual-path: SUGGEST-during-rollout for a missing agents
+# file (FAILs --new-repo only); invalid content / bad shim FAIL under --new-repo / --strict.
+rp_check_coderabbit_skills() {
+  local slug="$1"
+  local repo_fail=0
+  local agents_text shim_text
+  local agents_ec=0 shim_ec=0
+  local agents_ok=0
+
+  rp_fetch_org_rule_text "$slug" "$rp_coderabbit_skills_agents_path" \
+    'coderabbit-skills agents' agents_text agents_ec
+  rp_fetch_org_rule_text "$slug" "$rp_coderabbit_skills_rule_path" \
+    'coderabbit-skills shim' shim_text shim_ec
+
+  if [[ -n "$agents_text" ]] && rp_coderabbit_skills_rule_is_valid "$agents_text" "$slug"; then
+    agents_ok=1
+  fi
+
+  rp_org_agents_rule_dual_path_outcome \
+    "$slug" 'coderabbit-skills' \
+    "$rp_coderabbit_skills_agents_path" "$rp_coderabbit_skills_rule_path" \
+    "$agents_text" "$shim_text" "$agents_ec" "$shim_ec" \
+    "$agents_ok" 1 \
+    'coderabbit-skills rule must be alwaysApply, name coderabbit skills and forbid --use-credits (consumers: canonical breadcrumb URL)' \
+    rp_coderabbit_skills_rule_content_for_apply_fix \
+    rp_coderabbit_skills_shim_content_for_apply_fix \
+    'coderabbit-skills-rule' 'coderabbit-skills agents rule + Cursor shim' || repo_fail=$?
+
+  return "$repo_fail"
+}
+
+# repository-helpers#860: a repo-level .coderabbit.yaml is advisory only. It never
+# FAILs (a repository can rely on the CodeRabbit app defaults); the SUGGEST names
+# the coderabbit-config skill, which creates and validates the file.
+rp_check_coderabbit_config() {
+  local slug="$1"
+  local config_text=''
+  local fetch_ec=0
+
+  config_text="$(rp_fetch_github_text_file "$slug" '.coderabbit.yaml')" || fetch_ec=$?
+  if (( fetch_ec == 2 )); then
+    if [[ "$rp_suggest" -eq 1 ]]; then
+      rp_log_suggest "${slug}: retry the .coderabbit.yaml check after GitHub API recovers"
+    else
+      rp_log_warn "${slug}: could not read .coderabbit.yaml (GitHub API error); skipping check"
+    fi
+    return 0
+  fi
+  if [[ -n "$config_text" ]]; then
+    rp_log_check_ok "$slug" '.coderabbit.yaml present' \
+      "$(rp_github_url "$slug" '/blob/main/.coderabbit.yaml')"
+    return 0
+  fi
+  if [[ "$rp_suggest" -eq 1 ]]; then
+    rp_log_suggest \
+      "${slug}: add .coderabbit.yaml (the coderabbit-config skill creates and validates it; repository-helpers#860)"
+  fi
+  return 0
 }
 
 readonly rp_github_content_formatting_agents_path='.agents/rules/github-content-formatting.md'
@@ -6504,6 +6767,8 @@ rp_apply_candidate_fix_stack() {
     # `gh stack submit` generates its own minimal PR body (just a tool footer) and does
     # not read the commit message body. Overwrite the PR body
     # directly so the rollout notice actually reaches the PR, not just the commit history.
+    # The title is set here too: gh stack derives it from the branch name ("repo practices/candidate fixes"), and
+    # a repo whose squash title is not a release signal never gets it corrected by the Conventional Commits check.
     pr_number=''
     pr_list_exit_code=0
     pr_number="$(github_api_exec_with_rate_limit_retry "repo-practices gh pr list candidate stack branch" \
@@ -6512,7 +6777,7 @@ rp_apply_candidate_fix_stack() {
       || pr_list_exit_code=$?
     pr_number="${pr_number//$'\n'/}"
     if (( pr_list_exit_code != 0 )) || [[ -z "$pr_number" ]]; then
-      rp_log_warn "${slug}: could not resolve PR number for candidate branch ${branch} — skipping rollout-notice body edit"
+      rp_log_warn "${slug}: could not resolve PR number for candidate branch ${branch} — skipping the title and rollout-notice body edit (the PR keeps its branch-name title)"
     else
       pr_body="$(rp_candidate_batch_body "$branch" "${paths[@]}")"
       pr_body_file=''
@@ -6521,16 +6786,16 @@ rp_apply_candidate_fix_stack() {
         || mktemp_exit_code=$?
       pr_body_file="${pr_body_file//$'\n'/}"
       if (( mktemp_exit_code != 0 )) || [[ -z "$pr_body_file" ]]; then
-        rp_log_warn "${slug}: could not create a temp file for the rollout-notice body — skipping PR #${pr_number} (${branch})"
+        rp_log_warn "${slug}: could not create a temp file for the rollout-notice body — skipping the title and body edit on PR #${pr_number} (${branch}); it keeps its branch-name title"
       else
         printf '%s' "$pr_body" >"$pr_body_file"
         pr_edit_exit_code=0
         github_api_exec_with_rate_limit_retry "repo-practices gh pr edit candidate stack rollout notice" \
-          -- gh pr edit "$pr_number" --repo "$slug" --body-file "$pr_body_file" \
+          -- gh pr edit "$pr_number" --repo "$slug" --title "$message" --body-file "$pr_body_file" \
           >/dev/null || pr_edit_exit_code=$?
         rm -f "$pr_body_file"
         if (( pr_edit_exit_code != 0 )); then
-          rp_log_warn "${slug}: failed to set rollout-notice body on PR #${pr_number} (${branch})"
+          rp_log_warn "${slug}: failed to set the title and rollout-notice body on PR #${pr_number} (${branch})"
         fi
       fi
     fi
@@ -6920,11 +7185,13 @@ rp_repo_uses_github_merge_queue() {
 
 # Exit 0 when protect-main is required, 1 when not, 2 on GitHub API failure
 # (do not treat API errors as "not required").
-# Exit 0 required, 1 not required, 2 when a GitHub API error left the answer unknown (#800).
+# Exit 0 required, 1 not required, 2 when a GitHub API error left the answer unknown (#800),
+# 3 when the rulesets API is unavailable on this plan (HTTP 403 plan limit, #889).
 rp_repo_requires_protect_main_ruleset() {
   local slug="$1"
   local mq_exit=0
   local release_please_ec=0
+  local labels_exit=0
   if [[ "$rp_merge_only" -eq 0 ]] && rp_is_strict_repo "$slug"; then
     return 0
   fi
@@ -6932,14 +7199,21 @@ rp_repo_requires_protect_main_ruleset() {
   if (( release_please_ec == 0 )); then
     return 0
   fi
-  if rp_repo_has_merge_it_label "$slug"; then
+  rp_repo_merge_it_label_check "$slug" || labels_exit=$?
+  if (( labels_exit == 0 )); then
     return 0
   fi
   rp_repo_uses_github_merge_queue "$slug" || mq_exit=$?
   if (( mq_exit == 0 )); then
     return 0
   fi
-  if (( mq_exit == 2 || release_please_ec == 2 )); then
+  if (( mq_exit == 2 || release_please_ec == 2 || labels_exit == 2 )); then
+    # Plan limit only when the ruleset read is the sole failure: a real release-please or label
+    # read error must not be masked by a later plan-limit 403 (#889).
+    if (( mq_exit == 2 && release_please_ec != 2 && labels_exit != 2 )) \
+      && rp_last_api_error_is_plan_limit; then
+      return 3
+    fi
     return 2
   fi
   return 1
@@ -8559,6 +8833,8 @@ rp_print_new_repo_checklist() {
       [ ] .agents/rules/repo-practices-after-config-change.md + .cursor/rules shim (github-repo-lint after config edits)
       [ ] .agents/rules/github-api-throttle.md + .cursor/rules shim (every gh call site via scripts/gh-api or github_api_exec_with_rate_limit_retry)
       [ ] .agents/rules/github-content-formatting.md + .cursor/rules shim (--body-file + lint-github-markdown for multi-paragraph content)
+      [ ] .agents/rules/coderabbit-skills.md + .cursor/rules shim (coderabbit skills at user level; review run caps and no --use-credits stay in force)
+      [ ] .coderabbit.yaml (advisory; the coderabbit-config skill creates and validates it)
       [ ] .gitignore must not ignore .cursor/rules/, .agents/rules/, or .agents/skills/
       [ ] .github/stacking-tool (graphite|gh-stack)
       [ ] secret-audit intake ledger entry after clean TruffleHog deep scan (scripts/secret-audit --repo OWNER/NAME --write-marker; docs/secret-audit-trufflehog.md)
@@ -9418,6 +9694,10 @@ rp_check_protect_main_ruleset() {
   local require_exit=0
 
   rp_repo_requires_protect_main_ruleset "$slug" || require_exit=$?
+  if (( require_exit == 3 )); then
+    rp_log_plan_skip "$slug" 'protect-main ruleset'
+    return 0
+  fi
   if (( require_exit == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not determine whether protect-main is required'
     rp_log_check_fail "$slug" 'protect-main ruleset (GitHub API error; retry)' \
@@ -9433,6 +9713,10 @@ rp_check_protect_main_ruleset() {
   fetch_exit=$?
   set -e
   if (( fetch_exit == 2 )); then
+    if rp_last_api_error_is_plan_limit; then
+      rp_log_plan_skip "$slug" 'protect-main ruleset'
+      return 0
+    fi
     rp_log_gh_api_fail "$slug" 'could not read protect-main ruleset'
     rp_log_check_fail "$slug" 'protect-main ruleset (GitHub API error; retry)' \
       "$(rp_github_url "$slug" '/settings/rules')"
@@ -9523,6 +9807,10 @@ rp_check_classic_main_protection() {
   local require_exit=0
 
   rp_repo_requires_protect_main_ruleset "$slug" || require_exit=$?
+  if (( require_exit == 3 )); then
+    rp_log_plan_skip "$slug" 'classic main branch protection'
+    return 0
+  fi
   if (( require_exit == 2 )); then
     rp_log_gh_api_fail "$slug" 'could not determine whether protect-main is required'
     rp_log_check_fail "$slug" 'classic main branch protection (GitHub API error; retry)' \
@@ -9538,6 +9826,10 @@ rp_check_classic_main_protection() {
   fetch_exit=$?
   set -e
   if (( fetch_exit == 2 )); then
+    if rp_last_api_error_is_plan_limit; then
+      rp_log_plan_skip "$slug" 'classic main branch protection'
+      return 0
+    fi
     rp_log_gh_api_fail "$slug" 'could not read classic main branch protection'
     rp_log_check_fail "$slug" 'classic main branch protection (GitHub API error; retry)' \
       "$(rp_github_url "$slug" '/settings/branches')"
@@ -9832,6 +10124,10 @@ rp_check_graphite_merge_queue() {
     return $?
   fi
   if (( mq_exit == 2 )); then
+    if rp_last_api_error_is_plan_limit; then
+      rp_log_plan_skip "$slug" 'GitHub merge queue setup'
+      return 0
+    fi
     rp_log_gh_api_fail "$slug" 'could not read protect-main ruleset for merge queue check'
     rp_log_check_fail "$slug" 'GitHub merge queue setup (GitHub API error; retry)' \
       "$(rp_github_url "$slug" '/settings/rules')"
@@ -11140,6 +11436,12 @@ rp_agent_reviewers_allowed_json() {
     --arg csv "$agent_review_reviewers_known_chain" '$csv | split(",")'
 }
 
+# rp_agent_review_max_rounds_allowed_json — JSON array of the digit strings the single-select accepts.
+rp_agent_review_max_rounds_allowed_json() {
+  rp_runner_jq_n 'repo-practices agent-review-max-rounds allowed values' -c \
+    --arg values "$agent_review_max_rounds_allowed_values" '$values | split(" ")'
+}
+
 # rp_agent_reviewers_put_schema <org> <name> <payload> — PUT one org property definition.
 rp_agent_reviewers_put_schema() {
   local -r org="$1" name="$2" payload="$3"
@@ -11149,7 +11451,7 @@ rp_agent_reviewers_put_schema() {
     --method PUT "orgs/${org}/properties/schema/${name}"
 }
 
-# rp_apply_agent_reviewers_schema <org> — define both org properties once per run.
+# rp_apply_agent_reviewers_schema <org> — define the three agent review org properties once per run.
 # GitHub rejects default_value on an optional property, so an unset value is the default.
 rp_apply_agent_reviewers_schema() {
   local -r org="$1"
@@ -11178,6 +11480,16 @@ rp_apply_agent_reviewers_schema() {
     rp_agent_reviewers_put_schema "$org" "$agent_review_reviewers_enabled_property_name" \
       "$payload" || put_exit_code=$?
   fi
+  if (( put_exit_code == 0 )); then
+    allowed="$(rp_agent_review_max_rounds_allowed_json)"
+    payload="$(rp_runner_jq_n 'repo-practices agent-review-max-rounds schema payload' -c \
+      --argjson allowed "$allowed" \
+      '{value_type: "single_select", required: false, allowed_values: $allowed,
+        description: ("Review rounds before the PR loop accepts a PR with CI green and nothing unanswered"
+          + " (unset: 3; 0 means no cap)")}')"
+    rp_agent_reviewers_put_schema "$org" "$agent_review_max_rounds_property_name" \
+      "$payload" || put_exit_code=$?
+  fi
   if (( put_exit_code != 0 )); then
     rp_log_warn "${org}: could not define the agent review custom properties (the gh token needs the admin:org scope); define them in the org settings instead"
     rp_agent_reviewers_schema_applied=2
@@ -11187,12 +11499,12 @@ rp_apply_agent_reviewers_schema() {
   return 0
 }
 
-# rp_agent_reviewers_schema_defined <org> — 0 when both org properties exist, 1 when one is
+# rp_agent_reviewers_schema_defined <org> — 0 when the three org properties exist, 1 when one is
 # missing, 2 when the schema cannot be read. GitHub omits unset properties from a repo's values,
 # so only the org schema can tell "undefined" from "defined but unset".
 rp_agent_reviewers_schema_defined() {
   local -r org="$1"
-  local schema_json
+  local schema_json rounds_allowed
   local fetch_exit=0 defined_exit=0
 
   schema_json="$(rp_gh_api_get_json "repo-practices gh org custom property schema" \
@@ -11200,18 +11512,30 @@ rp_agent_reviewers_schema_defined() {
   if (( fetch_exit != 0 )); then
     return 2
   fi
+  rounds_allowed="$(rp_agent_review_max_rounds_allowed_json)"
+  # The round cap must be the single-select this repo defines, with exactly the allowed digits: a schema that only
+  # shares the name (a text property, a select limited to "3", or one offering "7", which the loop rejects)
+  # would make --apply-fix skip the definition
+  # and leave documented values unselectable or undocumented ones selectable.
   rp_runner_jq_file "repo-practices agent-reviewers schema defined" "$schema_json" -e \
     --arg a "$agent_review_reviewers_property_name" \
     --arg b "$agent_review_reviewers_enabled_property_name" \
-    '[.[]?.property_name] | (index($a) != null) and (index($b) != null)' >/dev/null \
+    --arg c "$agent_review_max_rounds_property_name" \
+    --argjson allowed "$rounds_allowed" \
+    '([.[]? | select(.property_name == $c)] | first) as $r
+      | [.[]?.property_name] as $names
+      | (($names | index($a)) != null) and (($names | index($b)) != null)
+        and ($r != null) and ($r.value_type == "single_select")
+        and (($allowed - ($r.allowed_values // [])) == [])
+        and ((($r.allowed_values // []) - $allowed) == [])' >/dev/null \
     || defined_exit=$?
   return "$defined_exit"
 }
 
 rp_check_agent_reviewers_property() {
   local slug="$1"
-  local values_json reviewers_entry enabled_entry allowed url
-  local fetch_exit=0 invalid_exit=0 defined_exit=0
+  local values_json reviewers_entry enabled_entry rounds_entry allowed rounds_allowed url rounds_msg suggest_msg
+  local fetch_exit=0 invalid_exit=0 defined_exit=0 value_invalid=0
 
   url="$(rp_github_url "$slug" '/settings/custom-properties')"
   values_json="$(rp_gh_api_get_json "repo-practices gh custom properties" \
@@ -11231,6 +11555,7 @@ rp_check_agent_reviewers_property() {
   # A property a repo never set is absent from its values; that is valid (the default applies).
   allowed="$(rp_agent_reviewers_allowed_json)"
   if [[ -n "$reviewers_entry" ]]; then
+    invalid_exit=0
     rp_runner_jq_file "repo-practices agent-reviewers value valid" "$reviewers_entry" -e \
       --argjson allowed "$allowed" \
       '(.value // []) | (if type == "array" then . else [.] end)
@@ -11238,31 +11563,64 @@ rp_check_agent_reviewers_property() {
     if (( invalid_exit != 0 )); then
       rp_log_fail "${slug}: custom property '${agent_review_reviewers_property_name}' has an invalid value (allowed: coderabbit, copilot, bugbot)"
       rp_log_check_fail "$slug" 'agent reviewers property (invalid value)' "$url"
-      return 1
+      value_invalid=1
     fi
   fi
   if [[ -n "$enabled_entry" ]]; then
+    invalid_exit=0
     rp_runner_jq_file "repo-practices agent-review-enabled value valid" "$enabled_entry" -e \
       '(.value // "true") | tostring | . == "true" or . == "false"' >/dev/null \
       || invalid_exit=$?
     if (( invalid_exit != 0 )); then
       rp_log_fail "${slug}: custom property '${agent_review_reviewers_enabled_property_name}' has an invalid value (allowed: true, false)"
       rp_log_check_fail "$slug" 'agent review enabled property (invalid value)' "$url"
-      return 1
+      value_invalid=1
+    fi
+  fi
+  rounds_entry="$(rp_runner_jq_file "repo-practices agent-review-max-rounds entry" "$values_json" -c \
+    --arg name "$agent_review_max_rounds_property_name" \
+    '[.[]? | select(.property_name == $name)] | first // empty')"
+  if [[ -n "$rounds_entry" ]]; then
+    rounds_allowed="$(rp_agent_review_max_rounds_allowed_json)"
+    invalid_exit=0
+    rp_runner_jq_file "repo-practices agent-review-max-rounds value valid" "$rounds_entry" -e \
+      --argjson allowed "$rounds_allowed" \
+      '(if .value == null then "" else .value end) | tostring | . as $v | $v == "" or ($allowed | index($v) != null)' >/dev/null \
+      || invalid_exit=$?
+    if (( invalid_exit != 0 )); then
+      rounds_msg="${slug}: custom property '${agent_review_max_rounds_property_name}' has an invalid value"
+      rp_log_fail "${rounds_msg} (allowed: ${agent_review_max_rounds_allowed_values})"
+      rp_log_check_fail "$slug" 'agent review max rounds property (invalid value)' "$url"
+      value_invalid=1
     fi
   fi
   rp_agent_reviewers_schema_defined "${slug%%/*}" || defined_exit=$?
   if (( defined_exit == 1 )); then
     if [[ "$rp_apply_fix" -eq 1 ]]; then
       if ! rp_apply_agent_reviewers_schema "${slug%%/*}"; then
-        rp_log_suggest "${slug}: define org custom properties '${agent_review_reviewers_property_name}' (multi-select: coderabbit, copilot, bugbot) and '${agent_review_reviewers_enabled_property_name}' (true/false) in the org settings"
+        suggest_msg="define org custom properties '${agent_review_reviewers_property_name}'"
+        suggest_msg+=" (multi-select: coderabbit, copilot, bugbot),"
+        suggest_msg+=" '${agent_review_reviewers_enabled_property_name}' (true/false) and"
+        suggest_msg+=" '${agent_review_max_rounds_property_name}'"
+        suggest_msg+=" (single-select: ${agent_review_max_rounds_allowed_values}) in the org settings"
+        rp_log_suggest "${slug}: ${suggest_msg}"
       fi
     elif [[ "$rp_suggest" -eq 1 ]]; then
-      rp_log_suggest \
-        "${slug}: define org custom properties '${agent_review_reviewers_property_name}' and '${agent_review_reviewers_enabled_property_name}' (run scripts/github-repo-lint --repo ${slug} --apply-fix); until then only coderabbit is active"
+      suggest_msg="define org custom properties '${agent_review_reviewers_property_name}',"
+      suggest_msg+=" '${agent_review_reviewers_enabled_property_name}' and"
+      suggest_msg+=" '${agent_review_max_rounds_property_name}'"
+      suggest_msg+=" (run scripts/github-repo-lint --repo ${slug} --apply-fix); until then only coderabbit is"
+      suggest_msg+=" active and the review round cap is the default of ${agent_review_max_rounds_default}"
+      rp_log_suggest "${slug}: ${suggest_msg}"
     fi
-    rp_log_check_ok "$slug" 'agent reviewers (properties not defined; default: coderabbit only)' "$url"
+    if (( value_invalid != 0 )); then
+      return 1
+    fi
+    rp_log_check_ok "$slug" 'agent review properties (not defined; defaults apply)' "$url"
     return 0
+  fi
+  if (( value_invalid != 0 )); then
+    return 1
   fi
   rp_log_check_ok "$slug" 'agent reviewers property' "$url"
   return 0
@@ -11378,6 +11736,12 @@ rp_check_one_repo() {
       total_fail=$(( total_fail + 1 ))
     fi
     if ! rp_check_github_content_formatting "$slug"; then
+      total_fail=$(( total_fail + 1 ))
+    fi
+    if ! rp_check_coderabbit_skills "$slug"; then
+      total_fail=$(( total_fail + 1 ))
+    fi
+    if ! rp_check_coderabbit_config "$slug"; then
       total_fail=$(( total_fail + 1 ))
     fi
     if ! rp_check_repo_practices_after_config_change "$slug"; then

@@ -22,6 +22,8 @@
 #   email-failure       Email operator that the agent loop timed out
 #   give-up             Email + PR comment that the agent loop is stopping
 #   loop                Run request/wait/check until complete, triage needed, or timeout
+#   hold                Pause CodeRabbit on the PR so a series of fix pushes is not reviewed push by push
+#   release             Resume CodeRabbit after a hold (it then starts one review of the whole series; wait with loop)
 #
 # See .cursor/rules/pr-ship-and-review.mdc for the full loop.
 # shellcheck disable=SC2016  # jq filter strings passed to ar_runner_jq_file helpers
@@ -102,6 +104,8 @@ Commands:
   email-failure [--pr N] [--repo OWNER/NAME] [--reason TEXT]
   give-up [--pr N] [--repo OWNER/NAME] [--reason TEXT]
   loop [--pr N] [--repo OWNER/NAME]
+  hold [--pr N] [--repo OWNER/NAME]
+  release [--pr N] [--repo OWNER/NAME]
 
 Environment:
   AGENT_REVIEW_AGENT            Agent profile name (default: copilot)
@@ -109,6 +113,7 @@ Environment:
   AGENT_REVIEW_QUOTA_FALLBACK_CHAIN  Comma-separated quota escalation (default: coderabbit; the agent-reviewers property selects the set)
   AGENT_REVIEW_CODERABBIT_RESUME_PAUSED  0 leaves a CodeRabbit review that auto-paused on the head paused
                                          (default 1: the loop asks once per head for a full review, never while rate limited)
+  AGENT_REVIEW_RELEASE_GRACE_S      Seconds after `release` the loop waits for the incremental review before asking for one (default 600, 0 off)
   AGENT_REVIEW_NO_AGENT_GRACE_S  Seconds with no sign of any chain agent on the PR before the loop exits 13
                                  (default 900; 0 disables). CodeRabbit is only ever asked for a full review once it
                                  has been seen on the PR, and an unanswered ask is not repeated.
@@ -123,6 +128,8 @@ Environment:
   AGENT_REVIEW_REPORT_FROM      Email sender (required for complete/email-failure)
   AGENT_REVIEW_CYCLE_TIMEOUT    Legacy idle dwell (default: 15m); loop completes early when nothing is outstanding
   AGENT_REVIEW_PR_TIMEOUT       Non-convergence cap while review cycles keep iterating (default: 12h)
+  AGENT_REVIEW_MAX_ROUNDS       Review rounds before the loop accepts a PR with CI green and nothing unanswered
+                                (default: the agent-review-max-rounds repo property, else 3; 0 means no cap)
   AGENT_REVIEW_PROBE_REQUESTED_TTL  Expire outstanding Copilot/Bugbot probe waits (default: 15m)
   AGENT_REVIEW_TRANSIENT_RETRIES  Retries for transient merge/restack failures (default: 5)
   AGENT_REVIEW_TRANSIENT_RETRY_SLEEP  Sleep between transient retries (default: 30s)
@@ -147,17 +154,20 @@ Exit codes:
  11  permanent merge block (DIRTY/CONFLICTING/DRAFT) — human intervention required
  12  a waiting protected environment could not be approved (ERROR: ENVIRONMENT_APPROVAL_FAILED) — operator must approve it
  13  no review agent has shown itself on the PR within AGENT_REVIEW_NO_AGENT_GRACE_S (default 900s; ERROR: NO_REVIEW_AGENT_CONFIGURED) — set one up, or skip the loop
+ 14  the PR is on hold (`hold` posted `@coderabbitai pause`): pushes are not reviewed and nothing is waited for or
+     asked until `release`; complete_ready stays false while held (check, wait, loop; no operator email)
 
 Non-success loop exits email AGENT_REVIEW_REPORT_TO and post a PR comment when the loop
 command exits, except exit 3 (pending feedback) and exit 10 (CI failed): those are
 coding-agent ownership — fix or triage, then resume; escalate to a human only if unfixable.
+Exit 14 (on hold) is also no email: push the series of fixes, then `release`.
 Success (0 after complete, or PR merged) sends no failure notify.
 Give-up paths (6/7) notify once inside give-up; the loop epilogue skips duplicate email.
 EOF
 }
 
 cmd_status() {
-  local repo pr owner name snapshot head
+  local repo pr owner name snapshot head held
 
   repo="$(agent_review_resolve_repo "${1:-}")"
   read -r owner name < <(agent_review_repo_parts "${repo}")
@@ -171,7 +181,8 @@ cmd_status() {
   agent_review_assert_snapshot_complete "${snapshot}"
   head="$(wait_ar_jq_snapshot "$snapshot" '.data.repository.pullRequest.headRefOid')"
   agent_review_observe_all_agent_quota_on_pr "${repo}" "${pr}" "${head}" "${snapshot}" || true
-  agent_review_status_json_from_snapshot "${snapshot}" "${repo}" "${pr}"
+  held="$(agent_review_hold_flag "${repo}" "${pr}")"
+  agent_review_status_with_hold "$(agent_review_status_json_from_snapshot "${snapshot}" "${repo}" "${pr}")" "${held}"
 }
 
 # Approves a waiting protected environment (github-repo-lint, dep-updater, ...) on the operator's
@@ -297,6 +308,10 @@ agent_review_loop_default_stop_for_exit() {
       agent_review_loop_set_stop 'NO_REVIEW_AGENT_CONFIGURED' \
         'No review agent has shown itself on the PR; none looks configured for the repository.'
       ;;
+    14)
+      agent_review_loop_set_stop 'ON_HOLD' \
+        'The PR is on hold (CodeRabbit paused): release it to ask for the review of the pushes made meanwhile.'
+      ;;
     *)
       agent_review_loop_set_stop 'LOOP_STOPPED' \
         "Agent review loop stopped (exit ${exit_code})."
@@ -364,8 +379,9 @@ cmd_loop_exit_notify() {
   fi
   # Exit 3 (threads pending) and 10 (CI failed): coding-agent ownership — no
   # operator email / loop-stopped PR comment. Agent triages or fixes, then resumes.
-  # Escalate to humans only when a fix cannot be identified.
-  if (( exit_code == 3 || exit_code == 10 )); then
+  # Escalate to humans only when a fix cannot be identified. Exit 14 (on hold) is the operator's own choice,
+  # not a failure: nothing to report until `release`.
+  if (( exit_code == 3 || exit_code == 10 || exit_code == 14 )); then
     return 0
   fi
   if (( agent_review_loop_notified == 1 )); then
@@ -420,6 +436,11 @@ cmd_request_confirm_clean() {
       ;;
     3)
       printf 'wait-for-agent-review: no full review requested for PR #%s - CodeRabbit is not set up on this repository (see above)\n' \
+        "${pr}" >&2
+      return 0
+      ;;
+    4)
+      printf 'wait-for-agent-review: no full review requested for PR #%s - it is on hold or was just released (see above)\n' \
         "${pr}" >&2
       return 0
       ;;
@@ -517,9 +538,93 @@ cmd_request() {
   fi
 }
 
+# The message a held PR prints wherever the loop, check or wait stops for it (exit 14). It names the repository, so
+# the command can be copied from any checkout.
+agent_review_hold_notice() {
+  local -r pr="${1}"
+  local -r repo="${2}"
+
+  printf 'wait-for-agent-review: PR #%s is on hold - CodeRabbit is paused, so pushes are not reviewed and nothing is waited for or asked.\n' \
+    "${pr}" >&2
+  printf 'wait-for-agent-review: push the rest of the fixes, then run: %q release --pr %s --repo %s\n' \
+    "${script_dir}/wait-for-agent-review" "${pr}" "${repo}" >&2
+}
+
+# agent_review_hold_flag <repo> <pr>: prints true (on hold), false (not on hold) or unknown (the comments could not
+# be read). Anything that guards a completion or a release treats unknown like true.
+agent_review_hold_flag() {
+  local rc=0
+
+  agent_review_pr_on_hold "${1}" "${2}" || rc=$?
+  case "${rc}" in
+    0) printf 'true\n' ;;
+    1) printf 'false\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+# hold: pause CodeRabbit on the PR so a series of fix pushes is not reviewed push by push (#865). CodeRabbit's
+# included plan allows a few reviews per hour, and each fix push otherwise starts one (or queues behind the
+# hourly limit) only to be superseded by the next. The pause is `@coderabbitai pause`, a PR comment, so the hold
+# is visible on the PR and survives this session.
+cmd_hold() {
+  local repo pr state_rc=0
+
+  repo="$(agent_review_resolve_repo "${1:-}")"
+  pr="$(agent_review_resolve_pr "${2:-}" "${repo}")"
+  agent_review_require_cmd gh
+  agent_review_require_cmd jq
+  if ! agent_review_reviewers_is_enabled coderabbit "${repo}"; then
+    printf 'wait-for-agent-review: not holding PR #%s: CodeRabbit is not an enabled reviewer for %s (agent-reviewers property)\n' \
+      "${pr}" "${repo}" >&2
+    return 1
+  fi
+  agent_review_pr_on_hold "${repo}" "${pr}" || state_rc=$?
+  if (( state_rc == 2 )); then
+    agent_review_die "could not read the comments of PR #${pr}, so its hold state is unknown - run hold again"
+  fi
+  if (( state_rc == 0 )); then
+    printf 'wait-for-agent-review: PR #%s is already on hold\n' "${pr}" >&2
+    agent_review_hold_notice "${pr}" "${repo}"
+    return 0
+  fi
+  agent_review_pr_comment_post "wait-for-agent-review hold" "${repo}" "${pr}" '@coderabbitai pause' \
+    || agent_review_die "could not post the pause comment on PR #${pr}"
+  printf 'wait-for-agent-review: PR #%s is now on hold (posted @coderabbitai pause)\n' "${pr}" >&2
+  agent_review_hold_notice "${pr}" "${repo}"
+}
+
+# release: end a hold. `@coderabbitai resume` restarts CodeRabbit's automatic reviews and, by its documentation,
+# starts an incremental review of the commits pushed while it was paused, so this posts nothing else: asking for a
+# review as well would spend a second one of the hourly budget on the same head. The loop then waits for that
+# review as it does for any head; for a few minutes after the resume it does not read a leftover "paused" state as
+# a reason to ask (AGENT_REVIEW_RELEASE_GRACE_S), and it asks once after its usual cooldown if CodeRabbit stays
+# silent. An unreadable hold state is an error, never a no-op: the PR could still be paused.
+cmd_release() {
+  local repo pr state_rc=0
+
+  repo="$(agent_review_resolve_repo "${1:-}")"
+  pr="$(agent_review_resolve_pr "${2:-}" "${repo}")"
+  agent_review_require_cmd gh
+  agent_review_require_cmd jq
+  agent_review_pr_on_hold "${repo}" "${pr}" || state_rc=$?
+  if (( state_rc == 2 )); then
+    agent_review_die "could not read the comments of PR #${pr}, so it is unknown whether it is on hold - run release again"
+  fi
+  if (( state_rc == 1 )); then
+    printf 'wait-for-agent-review: PR #%s is not on hold - nothing to release\n' "${pr}" >&2
+    return 0
+  fi
+  agent_review_pr_comment_post "wait-for-agent-review release" "${repo}" "${pr}" '@coderabbitai resume' \
+    || agent_review_die "could not post the resume comment on PR #${pr}"
+  printf 'wait-for-agent-review: PR #%s released (posted @coderabbitai resume)\n' "${pr}" >&2
+  printf 'wait-for-agent-review: CodeRabbit starts one incremental review of the commits pushed while paused; wait for it with: %q loop --pr %s --repo %s\n' \
+    "${script_dir}/wait-for-agent-review" "${pr}" "${repo}" >&2
+}
+
 cmd_wait() {
   local repo pr timeout interval owner name head started snapshot review_body check_state_json check_state quota_hit
-  local last_activity now_epoch idle_break idle_s ci_rc
+  local last_activity now_epoch idle_break idle_s ci_rc hold_rc
 
   repo="$(agent_review_resolve_repo "${1:-}")"
   read -r owner name < <(agent_review_repo_parts "${repo}")
@@ -550,6 +655,25 @@ cmd_wait() {
     if (( ci_rc == 1 )); then
       agent_review_print_ci_failures "${repo}" "${pr}"
       return 10
+    fi
+    # A hold posted while this wait runs ends it too: nothing is reviewed until `release` (#865).
+    hold_rc=0
+    agent_review_pr_on_hold "${repo}" "${pr}" || hold_rc=$?
+    if (( hold_rc == 0 )); then
+      agent_review_hold_notice "${pr}" "${repo}"
+      return 14
+    fi
+    if (( hold_rc == 2 )); then
+      # The comments could not be read, so a hold cannot be ruled out: never evaluate a review as a success on a
+      # guess. Read again after the poll interval, within the same timeout.
+      if (( $(date +%s) - started >= timeout )); then
+        printf 'ERROR: WAIT_TIMEOUT wait-for-agent-review pr=%s waited=%ss timeout=%ss reason=hold-state-unknown\n' \
+          "${pr}" "$(( $(date +%s) - started ))" "${timeout}" >&2
+        return 2
+      fi
+      printf 'wait-for-agent-review: could not read the comments of PR #%s (hold state unknown) - polling again\n' "${pr}" >&2
+      sleep "${interval}"
+      continue
     fi
     snapshot="$(agent_review_graphql_wait_snapshot "${owner}" "${name}" "${pr}")"
     head="$(wait_ar_jq_snapshot "$snapshot" '.data.repository.pullRequest.headRefOid')"
@@ -689,7 +813,7 @@ cmd_list_feedback() {
 cmd_check() {
   local repo pr owner name snapshot status complete_ready fresh merge_state pr_merged agent_empty agent_quota
   local head_check_error head_check_findings head all_quotas_exhausted pending_count
-  local ci_conclusion merge_class
+  local ci_conclusion merge_class held
 
   # Drop stale diagnostics from prior polls so stop emails stay actionable.
   agent_review_loop_last_error=''
@@ -708,6 +832,8 @@ cmd_check() {
   head="$(wait_ar_jq_snapshot "$snapshot" '.data.repository.pullRequest.headRefOid')"
   agent_review_observe_all_agent_quota_on_pr "${repo}" "${pr}" "${head}" "${snapshot}" || true
   status="$(agent_review_status_json_from_snapshot "${snapshot}" "${repo}" "${pr}")"
+  held="$(agent_review_hold_flag "${repo}" "${pr}")"
+  status="$(agent_review_status_with_hold "${status}" "${held}")"
   pr_merged="$(wait_ar_jq_status "$status" '.pr_merged')"
   if [[ "${pr_merged}" == 'true' ]]; then
     printf '%s\n' "${status}"
@@ -719,6 +845,27 @@ cmd_check() {
     agent_review_print_ci_failures "${repo}" "${pr}"
     printf '%s\n' "${status}" >&2
     return 10
+  fi
+  # A held PR stops here, before the CI wait: nothing is reviewed until `release`, so there is nothing to wait for.
+  # A PR whose hold state could not be read does not decide on a guess in either direction: exit 2 makes the loop
+  # poll again (complete_ready is already false in the status above). Feedback that still needs an answer comes
+  # first in both cases (exit 3).
+  if [[ "${held}" == 'true' || "${held}" == 'unknown' ]]; then
+    pending_count="$(agent_review_pending_thread_count_from_snapshot "${repo}" "${pr}" "${snapshot}")"
+    if (( pending_count > 0 )); then
+      printf '%s\n' "${status}" >&2
+      agent_review_feedback_triage_json "${repo}" "${pr}" "${snapshot}"
+      printf 'wait-for-agent-review: %s feedback item(s) still need a reply or resolve (threads and comments)\n' \
+        "${pending_count}" >&2
+      return 3
+    fi
+    printf '%s\n' "${status}"
+    if [[ "${held}" == 'true' ]]; then
+      agent_review_hold_notice "${pr}" "${repo}"
+      return 14
+    fi
+    printf 'wait-for-agent-review: could not read the comments of PR #%s, so its hold state is unknown - polling again\n' "${pr}" >&2
+    return 2
   fi
   if [[ "${ci_conclusion}" == 'pending' ]] \
     || [[ "$(wait_ar_jq_status "$status" '.ci_ready')" != 'true' ]]; then
@@ -834,6 +981,12 @@ cmd_complete() {
     return 0
   fi
   complete_ready="$(wait_ar_jq_status "$status" '.complete_ready')"
+  if [[ "$(wait_ar_jq_status "$status" '.on_hold // false')" == 'true' ]]; then
+    agent_review_die "complete blocked: PR #${pr} is on hold, so its last pushes were not reviewed - run: ${script_dir}/wait-for-agent-review release --pr ${pr} --repo ${repo}"
+  fi
+  if [[ "$(wait_ar_jq_status "$status" '.hold_unknown // false')" == 'true' ]]; then
+    agent_review_die "complete blocked: could not read the comments of PR #${pr}, so it is unknown whether it is on hold - run complete again"
+  fi
   if [[ "${complete_ready}" != 'true' ]]; then
     agent_review_die 'complete requires agent and human review empty on current head with no unaddressed threads'
   fi
@@ -1644,6 +1797,261 @@ cmd_loop_resume_paused_coderabbit() {
   (( helper_rc == 0 ))
 }
 
+# Prints the epoch at which the watchdog asks for <head>: the cooldown's end plus the grace, and for a head first seen
+# after that end (the cache holds the day's cooldown, and a fresh push has its own on-push review coming) not before
+# the silent-head wait and grace from when the loop first saw it. Returns 1, printing nothing, for a head the loop has
+# not noted (no first-seen clock to count from). Shared by the watchdog and the heartbeat so they never disagree.
+# shellcheck disable=SC2154  # agent_review_default_coderabbit_* are assigned in scripts/lib/agent-review
+cmd_loop_watchdog_due_epoch() {
+  local -r head="$1"
+  local -r retry_epoch="$2"
+  local -r grace_s="${agent_review_default_coderabbit_post_cooldown_grace_s}"
+  local due_epoch silent_due_epoch
+
+  if [[ "${cmd_loop_head_seen_head:-}" != "${head}" ]]; then
+    return 1
+  fi
+  due_epoch=$(( retry_epoch + grace_s ))
+  if (( retry_epoch <= cmd_loop_head_seen_epoch )); then
+    silent_due_epoch=$(( cmd_loop_head_seen_epoch + agent_review_default_coderabbit_silent_head_wait_s + grace_s ))
+    if (( silent_due_epoch > due_epoch )); then
+      due_epoch="${silent_due_epoch}"
+    fi
+  fi
+  printf '%s\n' "${due_epoch}"
+}
+
+# Watchdog (#886): once CodeRabbit's cooldown plus the post-cooldown grace has passed and <head> has no
+# CodeRabbit review, no ask and no rate limit, post the gated full-review ask whatever phase the loop is in. A
+# long-lived loop once sat past that point with nothing posted and nothing printed, while a fresh loop on the same
+# head posted at once. It reuses the one-ask-per-head gate of the last-resort helper, so it never double-asks.
+# Returns 0 when an ask was just posted (the caller polls again), 1 when there is nothing to do. A failed or
+# refused ask that stays unposted for AGENT_REVIEW_STALL_NOTIFY_S past the due time emails the operator once per
+# head (default 600s; 0 turns the email off). AGENT_REVIEW_CODERABBIT_WATCHDOG=0 turns the watchdog off.
+# Call it directly, not inside $(...), so the once-per-head state survives.
+# shellcheck disable=SC2154  # agent_review_default_coderabbit_post_cooldown_grace_s is assigned in scripts/lib/agent-review
+cmd_loop_cooldown_watchdog() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="${4:-}"
+  local -r grace_s="${agent_review_default_coderabbit_post_cooldown_grace_s}"
+  local retry_after retry_epoch now_epoch due_epoch late_s head_status head_state head_state_epoch
+  local sent_rc=0 helper_rc=0 saved_agent profiles_dir provisional_retry
+
+  if [[ "${AGENT_REVIEW_CODERABBIT_WATCHDOG:-1}" == '0' ]]; then
+    return 1
+  fi
+  retry_after="$(agent_review_agent_quota_cache_retry_after_for_agent 'coderabbit')"
+  if [[ -z "${retry_after}" ]]; then
+    return 1
+  fi
+  retry_epoch="$(runner_exec_stdout "watchdog retry_after epoch" -- date -u -d "${retry_after}" +%s 2>/dev/null || true)"
+  if ! [[ "${retry_epoch}" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  now_epoch="$(runner_exec_stdout "watchdog now epoch" -- date -u +%s)"
+  # A head the loop has not noted has no first-seen clock, so it is not due.
+  if ! due_epoch="$(cmd_loop_watchdog_due_epoch "${head}" "${retry_epoch}")"; then
+    return 1
+  fi
+  if (( now_epoch < due_epoch )); then
+    return 1
+  fi
+  # A limit that is in force again (CodeRabbit answered an ask with a new wait) is honoured, not asked past.
+  if agent_review_agent_quota_rate_limited_for_agent 'coderabbit'; then
+    return 1
+  fi
+  head_status="$(agent_review_coderabbit_head_status "${repo}" "${head}")"
+  IFS=$'\t' read -r head_state head_state_epoch <<<"${head_status}"
+  # Only a head CodeRabbit has said nothing about (or only that it is rate limited) is waiting on an ask: a
+  # completed, running, skipped, paused or failed review each says something else.
+  if [[ "${head_state}" != 'none' && "${head_state}" != 'rate_limited' && "${head_state}" != 'unknown' ]]; then
+    return 1
+  fi
+  if [[ -n "${snapshot}" ]] \
+    && { agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}" \
+      || cmd_loop_agent_response_seen "${repo}" "${pr}" "${head}" 'coderabbit' "${snapshot}"; }; then
+    return 1
+  fi
+  saved_agent="${AGENT_REVIEW_AGENT:-copilot}"
+  agent_review_use_agent 'coderabbit'
+  profiles_dir="$(cd "${script_dir}/lib/agent-review-profiles" && pwd)"
+  # shellcheck disable=SC1090,SC1091  # profile loaded at runtime for last-resort helpers
+  source "${profiles_dir}/coderabbit"
+  agent_review_coderabbit_full_review_already_sent "${repo}" "${pr}" "${head}" || sent_rc=$?
+  late_s=$(( now_epoch - due_epoch ))
+  if (( sent_rc == 2 )); then
+    # The marker lookup failed, so posting stays off, but an overdue head must still reach the stall report.
+    agent_review_use_agent "${saved_agent}"
+    cmd_loop_watchdog_report_unposted "${repo}" "${pr}" "${head}" "${retry_after}" "${grace_s}" "${late_s}" 'marker lookup failed'
+    return 1
+  fi
+  if (( sent_rc != 1 )); then
+    agent_review_use_agent "${saved_agent}"
+    return 1
+  fi
+  if [[ "${head_state}" == 'unknown' ]]; then
+    # Both status reads failed and no ask is outstanding: nothing is asked on a guess, but an overdue head must still
+    # reach the stall report. (An outstanding ask was ruled out above, so an outage never reports one as unposted.)
+    agent_review_use_agent "${saved_agent}"
+    cmd_loop_watchdog_report_unposted "${repo}" "${pr}" "${head}" "${retry_after}" "${grace_s}" "${late_s}" 'CodeRabbit status unreadable'
+    return 1
+  fi
+  if agent_review_named_pr_check_is_pending "${repo}" "${pr}" 'CodeRabbit'; then
+    # A CodeRabbit workflow started after the cached head status was read: the loop waits for it instead (#368).
+    agent_review_use_agent "${saved_agent}"
+    return 1
+  fi
+  printf 'wait-for-agent-review: WATCHDOG cooldown ended %s (due %ss ago incl. %ss grace) and head %s has no CodeRabbit review and no ask awaiting a reply on PR #%s — posting the full-review ask\n' \
+    "${retry_after}" "${late_s}" "${grace_s}" "${head:0:7}" "${pr}" >&2
+  agent_review_profile_request_last_resort_full_review "${repo}" "${pr}" "${head}" || helper_rc=$?
+  if (( helper_rc == 3 || helper_rc == 4 )); then
+    # CodeRabbit was never seen on this repository (#759), or the PR is on hold / was just released (#865): nothing
+    # to ask on purpose, so neither a retry message nor a stall email.
+    agent_review_use_agent "${saved_agent}"
+    return 1
+  fi
+  if (( helper_rc == 0 )); then
+    # The helper also returns 0 without posting when CodeRabbit became rate limited meanwhile: that wait is the
+    # real one, so no provisional retry_after replaces it and no reply is awaited.
+    if agent_review_agent_quota_rate_limited_for_agent 'coderabbit'; then
+      agent_review_use_agent "${saved_agent}"
+      return 1
+    fi
+    cmd_loop_full_review_asked_head="${head}"
+    # Hold the gate closed until CodeRabbit replies, as the handler does after its own ask. The ask time is taken
+    # where the provisional retry_after is computed, so slow status and post calls cannot widen the gap between them.
+    printf -v cmd_loop_full_review_asked_epoch '%(%s)T' -1
+    provisional_retry="$(runner_exec_stdout "watchdog provisional retry_after" -- \
+      date --utc --date="now + ${grace_s} seconds" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)"
+    if [[ -n "${provisional_retry}" ]]; then
+      agent_review_coderabbit_quota_mark_exhausted \
+        "CodeRabbit full review requested on ${repo}#${pr} by the watchdog; holding asks until response or grace." \
+        "" "${provisional_retry}" || true
+    fi
+    agent_review_use_agent "${saved_agent}"
+    return 0
+  fi
+  agent_review_use_agent "${saved_agent}"
+  cmd_loop_watchdog_report_unposted "${repo}" "${pr}" "${head}" "${retry_after}" "${grace_s}" "${late_s}" "helper exit ${helper_rc}"
+  return 1
+}
+
+# Reports a watchdog ask that was not posted and, once the stall limit has passed, emails the operator once per head.
+cmd_loop_watchdog_report_unposted() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r retry_after="$4"
+  local -r grace_s="$5"
+  local -r late_s="$6"
+  local -r why="$7"
+  local stall_s
+
+  stall_s="${AGENT_REVIEW_STALL_NOTIFY_S:-600}"
+  if ! [[ "${stall_s}" =~ ^[0-9]+$ ]]; then
+    stall_s=600
+  else
+    # Decimal, whatever the spelling: arithmetic reads 0600 as octal and rejects 08.
+    stall_s=$(( 10#${stall_s} ))
+  fi
+  printf 'wait-for-agent-review: WATCHDOG ask for head %s on PR #%s was not posted (%s) — %ss past due, will retry\n' \
+    "${head:0:7}" "${pr}" "${why}" "${late_s}" >&2
+  if (( stall_s > 0 && late_s >= stall_s )) && [[ "${cmd_loop_stall_notified_head:-}" != "${head}" ]]; then
+    cmd_loop_stall_notified_head="${head}"
+    # The email helper dies when SMTP is not configured; a subshell keeps that from ending the loop.
+    ( agent_review_email_send_plain \
+      "PR agent review stalled: no CodeRabbit ask for head ${head:0:7} (#${pr})" \
+      "The review loop on ${repo}#${pr} is ${late_s}s past CodeRabbit's cooldown (${retry_after}) plus ${grace_s}s grace and the full-review ask for head ${head} could not be posted (${why}). Check the loop log and ask by hand with: gh pr comment ${pr} --repo ${repo} --body '@coderabbitai full review'" ) \
+      || printf 'wait-for-agent-review: WATCHDOG could not send the stall email for PR #%s\n' "${pr}" >&2
+  fi
+}
+
+# Heartbeat (#886): one line per pass that reaches the review wait saying what the loop is waiting for, until when and
+# what it does next. The earlier gates (merged, hold, CI, pending threads) and the transient-retry waits print their
+# own line, so no wait is silent. It reads the cached cooldown only (no GitHub call).
+cmd_loop_heartbeat() {
+  local -r pr="$1"
+  local -r head="$2"
+  local -r coderabbit_active="${3:-1}"
+  local retry_after retry_epoch now_epoch due_epoch next grace_s provisional_hold
+
+  if [[ "${coderabbit_active}" != '1' ]]; then
+    printf 'wait-for-agent-review: heartbeat PR #%s head %s waiting on [%s] — CodeRabbit is not enabled for this repository, no CodeRabbit cooldown applies\n' \
+      "${pr}" "${head:0:7}" "${agent_review_loop_wait_agents:-none}" >&2
+    return 0
+  fi
+  # This loop's own ask holds the gate with a provisional retry_after: that is a wait for CodeRabbit's reply, not a
+  # cooldown with an ask still to come.
+  # A later cached retry_after than the provisional hold is CodeRabbit's real answer to the ask (a new cooldown, after
+  # which one more ask is allowed): that falls through to the cooldown view below.
+  provisional_hold=0
+  if [[ "${cmd_loop_full_review_asked_head:-}" == "${head}" ]]; then
+    provisional_hold=1
+    retry_after="$(agent_review_agent_quota_cache_retry_after_for_agent 'coderabbit' 2>/dev/null || true)"
+    if [[ -n "${retry_after}" ]]; then
+      retry_epoch="$(runner_exec_stdout "heartbeat asked retry_after epoch" -- date -u -d "${retry_after}" +%s 2>/dev/null || true)"
+      if [[ "${retry_epoch}" =~ ^[0-9]+$ ]] \
+        && (( retry_epoch > ${cmd_loop_full_review_asked_epoch:-0} + ${agent_review_default_coderabbit_post_cooldown_grace_s:-60} + 5 )); then
+        provisional_hold=0
+      fi
+    fi
+  fi
+  if (( provisional_hold == 1 )); then
+    printf 'wait-for-agent-review: heartbeat PR #%s head %s waiting on [%s] — the full-review ask for this head is posted; waiting for CodeRabbit'"'"'s reply\n' \
+      "${pr}" "${head:0:7}" "${agent_review_loop_wait_agents:-none}" >&2
+    return 0
+  fi
+  retry_after="$(agent_review_agent_quota_cache_retry_after_for_agent 'coderabbit' 2>/dev/null || true)"
+  grace_s="${agent_review_default_coderabbit_post_cooldown_grace_s:-60}"
+  now_epoch="$(runner_exec_stdout "heartbeat now epoch" -- date -u +%s)"
+  if [[ -z "${retry_after}" ]]; then
+    next="no CodeRabbit cooldown on record; polling for a review of the head"
+  else
+    retry_epoch="$(runner_exec_stdout "heartbeat retry_after epoch" -- date -u -d "${retry_after}" +%s 2>/dev/null || true)"
+    if ! [[ "${retry_epoch}" =~ ^[0-9]+$ ]]; then
+      next="CodeRabbit cooldown ${retry_after} is unreadable"
+    elif (( now_epoch < retry_epoch )); then
+      next="CodeRabbit cooldown (source cache retry_after) ends ${retry_after}, in $(( retry_epoch - now_epoch ))s; then ${grace_s}s grace, then the full-review ask"
+    elif ! due_epoch="$(cmd_loop_watchdog_due_epoch "${head}" "${retry_epoch}")"; then
+      next="CodeRabbit cooldown ended ${retry_after}; this head has not been noted yet, so no ask is timed"
+    elif (( now_epoch < due_epoch )); then
+      next="CodeRabbit cooldown ended ${retry_after}; the full-review ask for this head is due in $(( due_epoch - now_epoch ))s (grace, or the silent-head wait for a head first seen after the cooldown)"
+    else
+      next="CodeRabbit cooldown ended ${retry_after}; the full-review ask is due now (the watchdog posts it if the head has no review or ask)"
+    fi
+  fi
+  printf 'wait-for-agent-review: heartbeat PR #%s head %s waiting on [%s] — %s\n' \
+    "${pr}" "${head:0:7}" "${agent_review_loop_wait_agents:-none}" "${next}" >&2
+}
+
+# Writes everything the loop prints to stderr to a log file as well and prints the path, so piping the loop through
+# `tail` cannot hide it (#886). AGENT_REVIEW_LOOP_LOG=0 turns it off; AGENT_REVIEW_LOOP_LOG_DIR picks the directory.
+cmd_loop_start_log() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local log_dir log_file stamp
+
+  if [[ "${AGENT_REVIEW_LOOP_LOG:-1}" == '0' ]]; then
+    return 0
+  fi
+  log_dir="${AGENT_REVIEW_LOOP_LOG_DIR:-${HOME}/scratch/repository-helpers/agent-review-loop-logs}"
+  if ! mkdir --parents "${log_dir}" 2>/dev/null; then
+    printf 'wait-for-agent-review: WARN could not create loop log directory %s — not logging to a file\n' "${log_dir}" >&2
+    return 0
+  fi
+  printf -v stamp '%(%Y%m%dT%H%M%S)T' -1
+  log_file="${log_dir}/${repo//\//_}-pr${pr}-${stamp}-$$.log"
+  # Open the file here, synchronously: tee's own failure to create it would be asynchronous and unseen.
+  if ! : >>"${log_file}" 2>/dev/null; then
+    printf 'wait-for-agent-review: WARN could not create loop log %s — not logging to a file\n' "${log_file}" >&2
+    return 0
+  fi
+  printf 'wait-for-agent-review: loop log: %s\n' "${log_file}" >&2
+  exec 2> >(tee --append "${log_file}" >&2)
+}
+
 # cmd_loop_note_head <head>: records when the loop first saw <head> (a new push starts the clock and the
 # wait-message throttle over; a restarted loop restarts it too, which only delays the silent-head ask).
 # Call it from the loop body, not inside $(...), so the state survives.
@@ -1852,6 +2260,11 @@ cmd_loop_handle_coderabbit_rate_limit() {
           "${pr}" >&2
         return 3
       fi
+      # A pause posted during the cooldown ends it: nothing is reviewed until `release` (#865).
+      if cmd_loop_stop_if_held "${repo}" "${pr}"; then
+        agent_review_loop_wait_remove 'coderabbit' || true
+        return 14
+      fi
       remaining="$(agent_review_agent_quota_seconds_until_retry_for_agent 'coderabbit' || true)"
       if [[ -z "${remaining}" ]]; then
         remaining="${poll_s}"
@@ -2042,8 +2455,9 @@ cmd_loop_handle_coderabbit_rate_limit() {
   fi
   request_rc=0
   agent_review_profile_request_last_resort_full_review "${repo}" "${pr}" "${head}" || request_rc=$?
-  if (( request_rc == 3 )); then
-    # CodeRabbit has never been seen on this repository: nothing was asked and nothing is awaited (#759).
+  if (( request_rc == 3 || request_rc == 4 )); then
+    # CodeRabbit has never been seen on this repository (#759), or the PR is on hold / was just released (#865):
+    # nothing was asked and nothing is awaited.
     agent_review_loop_wait_remove 'coderabbit' || true
     agent_review_use_agent "${saved_agent}"
     return 1
@@ -2053,6 +2467,8 @@ cmd_loop_handle_coderabbit_rate_limit() {
     agent_review_use_agent "${saved_agent}"
     return 0
   fi
+  cmd_loop_full_review_asked_head="${head}"
+  printf -v cmd_loop_full_review_asked_epoch '%(%s)T' -1
   # Keep the wait gate closed until CR replies (observe extends retry_after) or grace
   # elapses. Clearing observed here used to allow another full-review ask while CR's
   # "More reviews will be available in N minutes" reply was still in flight.
@@ -2116,7 +2532,7 @@ cmd_loop_maybe_request_agents_on_head() {
   snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
   while true; do
     if ! agent="$(agent_review_quota_probe_agent_for_today 2>/dev/null)"; then
-      printf 'wait-for-agent-review: all agent quotas exhausted for today — no review requests on PR #%s\n' \
+      printf 'wait-for-agent-review: no fallback reviewer (Copilot, Bugbot) is enabled or has quota left today — fallback nudge skipped on PR #%s; this does not block the CodeRabbit full-review ask\n' \
         "${pr}" >&2
       break
     fi
@@ -2251,6 +2667,13 @@ cmd_complete_idle() {
   head="$(wait_ar_jq_snapshot "$snapshot" '.data.repository.pullRequest.headRefOid')"
   agent_review_observe_all_agent_quota_on_pr "${repo}" "${pr}" "${head}" "${snapshot}" || true
   status="$(cmd_status "${repo}" "${pr}")"
+  # A held PR (or one whose hold state could not be read) never completes, whoever asks: complete_ready is already
+  # false, but the checklist and sign-off path below would still email "complete" (#865).
+  if [[ "$(wait_ar_jq_status "$status" '.on_hold // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "$status" '.hold_unknown // false')" == 'true' ]]; then
+    printf 'wait-for-agent-review: refusing idle complete - PR #%s is on hold or its hold state is unknown\n' "${pr}" >&2
+    return 2
+  fi
   if [[ "${mode}" == 'early' ]] \
     && ! cmd_loop_nothing_outstanding "${repo}" "${pr}" "${status}" "${snapshot}" "${head}"; then
     printf 'wait-for-agent-review: refusing early complete — agent review still outstanding on PR #%s\n' \
@@ -2295,6 +2718,118 @@ cmd_complete_idle() {
       "${pr}" "${idle_s}" >&2
   fi
   return 0
+}
+
+# cmd_complete_max_rounds <repo> <pr> <head> <rounds> <max_rounds> <signed_off> — the loop's success at the round
+# cap (repository-helpers#861): one machine-parseable NOTE and an operator email that says why it stopped, so the
+# merge is a decision and not a silent timeout. No gh approve; merge stays an explicit operator step.
+cmd_complete_max_rounds() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r rounds="$4"
+  local -r max_rounds="$5"
+  local -r signed_off="$6"
+
+  # Re-check the title before the operator email, like cmd_complete: titles can drift (#651).
+  if ! pr_cc_ensure_pr_title "${repo}" "${pr}"; then
+    agent_review_die \
+      "complete blocked: PR #${pr} title is not a Conventional Commits header (see ERROR: PR_CC_TITLE_* above)"
+  fi
+  printf 'NOTE: AGENT_REVIEW_MAX_ROUNDS pr=#%s repo=%s head=%s rounds=%s cap=%s signed_off=%s reason=max-rounds\n' \
+    "${pr}" "${repo}" "${head:0:7}" "${rounds}" "${max_rounds}" "${signed_off}" >&2
+  # The loop runs this inside an if, where errexit is off, so a failed delivery must be checked here: completing
+  # without telling the operator would defeat the point of the email (the merge is a decision).
+  if ! agent_review_email_max_rounds_complete "${repo}" "${pr}" "${rounds}" "${max_rounds}" "${signed_off}"; then
+    agent_review_die "could not email the operator about the round cap on PR #${pr}; not completing silently"
+  fi
+  printf 'PR #%s review loop complete at the round cap (%s of %s rounds; emailed operator, no self-approve)\n' \
+    "${pr}" "${rounds}" "${max_rounds}" >&2
+}
+
+
+# cmd_loop_restack_at_cap <repo> <pr> — restacks a capped head that is BEHIND its base. Returns 0 when it was
+# restacked (the caller starts a new pass), 4 when the restack failed for good (the loop stops) and 1 for a
+# transient failure (mergeability not settled yet; the caller retries with the loop's own backoff and cap).
+cmd_loop_restack_at_cap() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local restack_exit=0
+
+  cmd_restack "${repo}" "${pr}" || restack_exit=$?
+  if (( restack_exit == 0 )); then
+    return 0
+  fi
+  if (( restack_exit == 4 )); then
+    return 4
+  fi
+  return 1
+}
+# cmd_loop_complete_at_max_rounds <repo> <pr> <head> <snapshot> — returns 0 after completing the PR at its round
+# cap, 1 when the loop should carry on, 2 when a capped head is only BEHIND its base (the caller restacks it and
+# starts a new pass). It runs once CI is green and no feedback is unanswered (the loop's earlier gates), and before any
+# wait on a reviewer: at the cap another review would only start another round.
+# A cap of 0 turns it off. Those gates ran a moment ago, so readiness is read again from the same status that
+# cmd_check and the idle wait use (merge_ready: CLEAN, BLOCKED on a required review, or UNSTABLE while still
+# mergeable; BEHIND, conflicts and every other state are not ready):
+# a push, a CI failure or a merge problem that landed since keeps the PR in its normal path, never completed
+# on stale data. The round count comes from the snapshot the loop asserted complete.
+cmd_loop_complete_at_max_rounds() {
+  local -r repo="$1"
+  local -r pr="$2"
+  local -r head="$3"
+  local -r snapshot="$4"
+  local max_rounds rounds status status_head ci_ready merge_ready merge_state pending comments_json
+  local signed_off=0
+
+  max_rounds="$(agent_review_max_rounds_effective "${repo}")"
+  if (( max_rounds == 0 )); then
+    return 1
+  fi
+  rounds="$(agent_review_feedback_rounds_from_snapshot "${snapshot}")" || return 1
+  if (( rounds < max_rounds )); then
+    return 1
+  fi
+  # The unanswered-feedback count must not rest on a best-effort read: a failed issue-comment fetch would look like
+  # "no comment pending". Read the comments strictly once and let cmd_status reuse exactly that read; when it fails
+  # the PR stays in its normal path.
+  if ! comments_json="$(agent_review_pr_issue_comments_json_strict "${repo}" "${pr}")"; then
+    printf 'wait-for-agent-review: PR #%s is at its round cap (%s of %s)' "${pr}" "${rounds}" "${max_rounds}" >&2
+    printf ' but its comments could not be read; continuing\n' >&2
+    return 1
+  fi
+  status="$(AGENT_REVIEW_ISSUE_COMMENTS_PREFETCH="${comments_json}" cmd_status "${repo}" "${pr}")"
+  # A held PR, or one whose hold state could not be read, is never completed by the cap: the cap accepts a head that
+  # CodeRabbit may not have reviewed, and a hold means it has not (#865).
+  if [[ "$(wait_ar_jq_status "$status" '.on_hold // false')" == 'true' ]] \
+    || [[ "$(wait_ar_jq_status "$status" '.hold_unknown // false')" == 'true' ]]; then
+    return 1
+  fi
+  status_head="$(wait_ar_jq_status "${status}" '.head_sha // ""')"
+  ci_ready="$(wait_ar_jq_status "${status}" '.ci_ready')"
+  merge_ready="$(wait_ar_jq_status "${status}" '.merge_ready')"
+  merge_state="$(wait_ar_jq_status "${status}" '.merge_state_status // ""')"
+  pending="$(wait_ar_jq_status "${status}" '.pending_threads // 0')"
+  # A capped head that is only BEHIND its base is restacked here: no reviewer will post another review to push the
+  # loop into its restack path, so it would wait for one until the PR timeout. The next pass reads the new head.
+  if [[ "${status_head}" == "${head}" && "${ci_ready}" == 'true' && "${merge_ready}" != 'true' ]] \
+    && (( pending == 0 )) && [[ "$(agent_review_merge_state_class "${merge_state}")" == 'behind' ]]; then
+    printf 'wait-for-agent-review: PR #%s is at its round cap (%s of %s) and BEHIND its base; restacking\n' \
+      "${pr}" "${rounds}" "${max_rounds}" >&2
+    return 2
+  fi
+  if [[ "${status_head}" != "${head}" || "${ci_ready}" != 'true' || "${merge_ready}" != 'true' ]] \
+    || (( pending > 0 )); then
+    printf 'wait-for-agent-review: PR #%s is at its round cap (%s of %s) but is not ready to complete' \
+      "${pr}" "${rounds}" "${max_rounds}" >&2
+    printf ' (head=%s ci_ready=%s merge_ready=%s pending=%s); continuing\n' \
+      "${status_head:0:7}" "${ci_ready}" "${merge_ready}" "${pending}" >&2
+    return 1
+  fi
+  if agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}"; then
+    signed_off=1
+  fi
+  cmd_complete_max_rounds "${repo}" "${pr}" "${head}" "${rounds}" "${max_rounds}" "${signed_off}"
 }
 
 # Names of the agents in the repo's chain that are evidently set up on the PR (one per line): CodeRabbit
@@ -2405,12 +2940,29 @@ cmd_loop_abort_if_no_agent_configured() {
   return 13
 }
 
+# cmd_loop_stop_if_held <repo> <pr>: exit 0 (after printing the notice and recording the stop) when the PR is on
+# hold, 1 otherwise. A PR on hold (#865) has CodeRabbit paused, so a push is not reviewed and there is no sign-off
+# to wait for or to ask for: the loop stops at once instead of blocking on a review that cannot come, and
+# `release` asks for the one review of the whole series. The loop then waits for it as usual. The hold comes
+# before the round cap and the idle completion, so a held PR cannot complete without that review (the cap still
+# applies once it is released). An unreadable hold state is not a stop: the next poll reads it again, and
+# complete_ready stays false meanwhile (agent_review_status_with_hold).
+cmd_loop_stop_if_held() {
+  if [[ "$(agent_review_hold_flag "${1}" "${2}")" != 'true' ]]; then
+    return 1
+  fi
+  agent_review_hold_notice "${2}" "${1}"
+  agent_review_loop_set_stop 'ON_HOLD' \
+    'The PR is on hold (CodeRabbit paused): release it to ask for the review of the pushes made meanwhile.'
+  return 0
+}
+
 cmd_loop() {
   local repo pr pr_started last_head head now
   local pr_cap cycle_cap check_exit ci_exit pending_exit rate_exit status
   local owner name snapshot complete_exit status_pending check_stdout check_stdout_file
   local transient_retries transient_max transient_sleep restack_exit
-  local coderabbit_active
+  local coderabbit_active cap_exit hold_state
 
   repo="$(agent_review_resolve_repo "${1:-}")"
   pr="$(agent_review_resolve_pr "${2:-}" "${repo}")"
@@ -2424,6 +2976,7 @@ cmd_loop() {
   transient_sleep="${agent_review_default_transient_retry_sleep_s}"
   agent_review_require_cmd gh
   agent_review_require_cmd jq
+  cmd_loop_start_log "${repo}" "${pr}"
   pr_started="$(date +%s)"
   cmd_loop_agent_seen=0
   last_head=''
@@ -2439,6 +2992,20 @@ cmd_loop() {
   while true; do
     now="$(date +%s)"
     if (( now - pr_started >= pr_cap )); then
+      # The PR cap does not end a held PR: nothing is reviewed until `release`, so there is nothing to give up on.
+      # Feedback that still needs an answer comes first, as on every other held path (exit 3).
+      if [[ "$(agent_review_hold_flag "${repo}" "${pr}")" == 'true' ]]; then
+        pending_exit=0
+        agent_review_abort_if_pending_threads "${repo}" "${pr}" || pending_exit=$?
+        if (( pending_exit == 3 )); then
+          agent_review_loop_set_stop 'THREADS_PENDING' \
+            'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
+          return 3
+        fi
+        if cmd_loop_stop_if_held "${repo}" "${pr}"; then
+          return 14
+        fi
+      fi
       status="$(cmd_status "${repo}" "${pr}" 2>/dev/null || true)"
       read -r owner name < <(agent_review_repo_parts "${repo}")
       snapshot="$(agent_review_graphql_pr_snapshot "${owner}" "${name}" "${pr}" 2>/dev/null || true)"
@@ -2457,6 +3024,32 @@ cmd_loop() {
     if agent_review_pr_is_merged "${repo}" "${pr}"; then
       printf 'PR #%s is merged — loop complete\n' "${pr}" >&2
       return 0
+    fi
+    # A held PR stops before anything that acts on CI (approving a waiting environment, waiting for checks): nothing
+    # is reviewed until `release`. Feedback that still needs an answer comes first (exit 3).
+    hold_state="$(agent_review_hold_flag "${repo}" "${pr}")"
+    if [[ "${hold_state}" == 'true' ]]; then
+      pending_exit=0
+      agent_review_abort_if_pending_threads "${repo}" "${pr}" || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        agent_review_loop_set_stop 'THREADS_PENDING' \
+          'Feedback items still need a reply or resolve (threads, issue comments, review bodies).'
+        return 3
+      fi
+      if cmd_loop_stop_if_held "${repo}" "${pr}"; then
+        return 14
+      fi
+    elif [[ "${hold_state}" == 'unknown' ]]; then
+      # The comments could not be read, so a hold cannot be ruled out: do not approve environments, wait on CI or ask
+      # for a review on a guess. Read again on the next pass (the PR cap bounds this).
+      printf 'wait-for-agent-review loop: could not read the comments of PR #%s (hold state unknown) - polling again\n' "${pr}" >&2
+      pending_exit=0
+      cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
+        "${agent_review_default_poll_interval_s}" 'hold state unknown' || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        return 3
+      fi
+      continue
     fi
     ci_exit=0
     cmd_loop_abort_if_ci_failed "${repo}" "${pr}" || ci_exit=$?
@@ -2496,15 +3089,63 @@ cmd_loop() {
     agent_review_assert_snapshot_complete "${snapshot}"
     head="$(wait_ar_jq_snapshot "$snapshot" '.data.repository.pullRequest.headRefOid')"
     cmd_loop_note_head "${head}"
+    # A repo that does not use CodeRabbit (agent-reviewers property) never waits on its checks or rate limit; the
+    # CI and feedback gates still apply (#716).
+    coderabbit_active=1
+    if ! agent_review_reviewers_is_enabled coderabbit "${repo}"; then
+      coderabbit_active=0
+    fi
+    cmd_loop_heartbeat "${pr}" "${head}" "${coderabbit_active}"
+    # Round cap (#861): CI is green and nothing is unanswered here, so a PR that has had its rounds is accepted
+    # instead of waiting for another review.
+    cap_exit=0
+    cmd_loop_complete_at_max_rounds "${repo}" "${pr}" "${head}" "${snapshot}" || cap_exit=$?
+    if (( cap_exit == 0 )); then
+      return 0
+    fi
+    if (( cap_exit == 2 )); then
+      restack_exit=0
+      cmd_loop_restack_at_cap "${repo}" "${pr}" || restack_exit=$?
+      if (( restack_exit == 0 )); then
+        transient_retries=0
+        agent_review_loop_attempt_count=0
+        agent_review_loop_last_error=''
+        agent_review_loop_last_merge_state=''
+        last_head=''
+        continue
+      fi
+      transient_retries=$((transient_retries + 1))
+      agent_review_loop_attempt_count="${transient_retries}"
+      if (( restack_exit == 4 || transient_retries >= transient_max )); then
+        agent_review_loop_set_stop 'RESTACK_FAILED' \
+          "${agent_review_loop_last_error:-Restack of a PR at its round cap failed — human intervention required.}"
+        return 4
+      fi
+      printf 'wait-for-agent-review loop: transient restack issue on PR #%s at its round cap (retry %s/%s)…\n' \
+        "${pr}" "${transient_retries}" "${transient_max}" >&2
+      pending_exit=0
+      cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
+        "${transient_sleep}" 'transient restack poll' || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        return 3
+      fi
+      continue
+    fi
     cmd_loop_observe_quota_on_pr "${repo}" "${pr}" "${head}" "${snapshot}"
     agent_review_sync_active_probe_agent || true
     cmd_loop_abort_if_no_agent_configured "${repo}" "${pr}" "${head}" "${snapshot}" "${pr_started}" \
       || return $?
-    # A repo that does not use CodeRabbit (agent-reviewers property) never waits on its checks or
-    # rate limit; the CI and feedback gates still apply (#716).
-    coderabbit_active=1
-    if ! agent_review_reviewers_is_enabled coderabbit "${repo}"; then
-      coderabbit_active=0
+    # Watchdog (#886): an elapsed cooldown with no review or ask on the head is acted on whatever phase the loop
+    # is in, before any wait below can defer it.
+    if (( coderabbit_active == 1 )) \
+      && cmd_loop_cooldown_watchdog "${repo}" "${pr}" "${head}" "${snapshot}"; then
+      pending_exit=0
+      cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
+        "${agent_review_default_poll_interval_s}" 'CodeRabbit watchdog ask reply' || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        return 3
+      fi
+      continue
     fi
     # Wait for an in-flight CodeRabbit on-push check before last-resort full review.
     # handle_coderabbit_rate_limit used to run first and could post @coderabbitai full review
@@ -2516,6 +3157,20 @@ cmd_loop() {
       pending_exit=0
       cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
         "${agent_review_default_poll_interval_s}" 'CodeRabbit workflow' || pending_exit=$?
+      if (( pending_exit == 3 )); then
+        return 3
+      fi
+      continue
+    fi
+    # Right after `release` CodeRabbit starts its incremental review: wait for it instead of asking for another one
+    # while the head may still show the old paused state or an old rate-limit cooldown (#865). Bounded by the grace.
+    if (( coderabbit_active == 1 )) \
+      && ! agent_review_agent_signed_off_on_head "${snapshot}" "${head}" "${repo}" "${pr}" \
+      && agent_review_pr_released_within "${repo}" "${pr}" "$(agent_review_release_grace_s)"; then
+      printf 'wait-for-agent-review loop: PR #%s was just released - waiting for the CodeRabbit incremental review…\n' "${pr}" >&2
+      pending_exit=0
+      cmd_loop_sleep_abort_if_pending "${repo}" "${pr}" \
+        "${agent_review_default_poll_interval_s}" 'CodeRabbit release review' || pending_exit=$?
       if (( pending_exit == 3 )); then
         return 3
       fi
@@ -2541,6 +3196,9 @@ cmd_loop() {
     fi
     if (( rate_exit == 7 )); then
       return 7
+    fi
+    if (( rate_exit == 14 )); then
+      return 14
     fi
     if (( rate_exit == 0 )); then
       continue
@@ -2630,6 +3288,12 @@ cmd_loop() {
       10)
         agent_review_loop_set_stop 'CI_FAILED' 'Required CI checks failed.'
         return 10
+        ;;
+      14)
+        # A hold posted after the loop's own hold check and before cmd_check ran: the same stop, not a failed check.
+        agent_review_loop_set_stop 'ON_HOLD' \
+          'The PR is on hold (CodeRabbit paused): release it to ask for the review of the pushes made meanwhile.'
+        return 14
         ;;
       11)
         agent_review_loop_set_stop 'MERGE_STATE_BLOCKED' \
@@ -2850,6 +3514,12 @@ main() {
       ;;
     restack)
       cmd_restack "${repo_arg}" "${pr_arg}"
+      ;;
+    hold)
+      cmd_hold "${repo_arg}" "${pr_arg}"
+      ;;
+    release)
+      cmd_release "${repo_arg}" "${pr_arg}"
       ;;
     resolve-thread)
       cmd_resolve_thread "${thread_id}" "${force_resolve}"

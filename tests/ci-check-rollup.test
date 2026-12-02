@@ -61,6 +61,75 @@ else
   fail=$(( fail + 1 ))
 fi
 
+printf '\n=== functional: required SKIPPED with sibling SUCCESS is success (#857) ===\n'
+# blumkin-style: path-filtered required Rust job reports SKIPPED while other required jobs succeed.
+# GitHub treats that SKIPPED required check as satisfied; gating must too (else WAIT_TIMEOUT).
+required_with_skipped_rust='[
+  {"name":"Scaffold checks","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Python lint & format checks","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Pytest (hermetic)","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Packaging smoke","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Shellcheck","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Rust lint & test (blumkin-agent)","conclusion":"SKIPPED","status":"COMPLETED"},
+  {"name":"Secret Scan","conclusion":"SUCCESS","status":"COMPLETED"}
+]'
+required_blumkin=$'Scaffold checks\nPython lint & format checks\nPytest (hermetic)\nPackaging smoke\nShellcheck\nRust lint & test (blumkin-agent)'
+if [[ "$(ci_rollup_conclusion_for_gating "$required_with_skipped_rust" "$required_blumkin")" == 'success' ]]; then
+  printf '[PASS] gating: required SKIPPED path-filter job is satisfied when siblings succeeded (#857)\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected success for required SKIPPED + sibling SUCCESS; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$required_with_skipped_rust" "$required_blumkin")"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: required NEUTRAL with sibling SUCCESS is success (#857) ===\n'
+# NEUTRAL is also ok_conclusions; cover it so a SKIPPED-only regression cannot hide a NEUTRAL break.
+required_with_neutral='[
+  {"name":"Scaffold checks","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"Rust lint & test (blumkin-agent)","conclusion":"NEUTRAL","status":"COMPLETED"}
+]'
+required_neutral_contexts=$'Scaffold checks\nRust lint & test (blumkin-agent)'
+if [[ "$(ci_rollup_conclusion_for_gating "$required_with_neutral" "$required_neutral_contexts")" == 'success' ]]; then
+  printf '[PASS] gating: required NEUTRAL is satisfied when a required sibling succeeded\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected success for required NEUTRAL + sibling SUCCESS; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$required_with_neutral" "$required_neutral_contexts")"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: required SKIPPED alone (no SUCCESS sibling) stays pending (#430/#857) ===\n'
+required_skipped_only_rust='[
+  {"name":"Scaffold checks","conclusion":"SKIPPED","status":"COMPLETED"},
+  {"name":"Rust lint & test (blumkin-agent)","conclusion":"SKIPPED","status":"COMPLETED"}
+]'
+required_two=$'Scaffold checks\nRust lint & test (blumkin-agent)'
+if [[ "$(ci_rollup_conclusion_for_gating "$required_skipped_only_rust" "$required_two")" == 'pending' ]]; then
+  printf '[PASS] gating: all-SKIPPED required set stays pending (no SUCCESS sibling)\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected pending when every required check is SKIPPED; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$required_skipped_only_rust" "$required_two")"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: all-SKIPPED required + optional SUCCESS stays pending (#430/#857) ===\n'
+# An optional non-required SUCCESS must not greenlight an all-SKIPPED required set.
+required_skipped_optional_ok='[
+  {"name":"Scaffold checks","conclusion":"SKIPPED","status":"COMPLETED"},
+  {"name":"Rust lint & test (blumkin-agent)","conclusion":"SKIPPED","status":"COMPLETED"},
+  {"name":"Optional smoke","conclusion":"SUCCESS","status":"COMPLETED"}
+]'
+if [[ "$(ci_rollup_conclusion_for_gating "$required_skipped_optional_ok" "$required_two")" == 'pending' ]]; then
+  printf '[PASS] gating: optional SUCCESS does not satisfy all-SKIPPED required set\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected pending when only an optional check succeeded; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$required_skipped_optional_ok" "$required_two")"
+  fail=$(( fail + 1 ))
+fi
+
 printf '\n=== functional: ci_rollup_failed_lines extracts failure context ===\n'
 rollup='[
   {"name":"lint","conclusion":"SUCCESS","detailsUrl":"https://example.com/ok"},
@@ -211,11 +280,54 @@ else
   printf '[FAIL] gating: a green sharded PR was not success with the discovered contexts\n'
   fail=$(( fail + 1 ))
 fi
-if [[ "$(ci_rollup_conclusion_for_gating "$matrix_latest" "$old_contexts")" == 'pending' ]]; then
-  printf '[PASS] gating: the old context list with the expression is pending forever (the regression)\n'
+# Pre-#733 context lists still named the expression job. That row is only ever SKIPPED; before #857
+# gating demanded SUCCESS and waited forever. With #857 SKIPPED required + sibling SUCCESS matches
+# GitHub branch protection (satisfied), so the gate succeeds — discovery still omits the expression.
+if [[ "$(ci_rollup_conclusion_for_gating "$matrix_latest" "$old_contexts")" == 'success' ]]; then
+  printf '[PASS] gating: old expression context is SKIPPED-satisfied when shards succeeded (#857)\n'
   pass=$(( pass + 1 ))
 else
-  printf '[FAIL] gating: expected the old expression context to keep the gate pending\n'
+  printf '[FAIL] gating: expected success for SKIPPED expression placeholder + green shards; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$matrix_latest" "$old_contexts")"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: required external-style FAILURE is failure not pending ===\n'
+# A name that matches is_external (e.g. dependabot) must still fail-fast when listed in $required.
+required_dependabot_fail='[
+  {"name":"Scaffold checks","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"dependabot","conclusion":"FAILURE","status":"COMPLETED"}
+]'
+required_with_dependabot=$'Scaffold checks\ndependabot'
+if [[ "$(ci_rollup_conclusion_for_gating "$required_dependabot_fail" "$required_with_dependabot")" == 'failure' ]]; then
+  printf '[PASS] gating: required external-style FAILURE is failure\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected failure for required dependabot FAILURE; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$required_dependabot_fail" "$required_with_dependabot")"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: empty-required ignores CANCELLED expression placeholder (#733/#857) ===\n'
+# post-pr-submission-checks gates with an empty required list. A cancel-in-progress race can leave
+# the unexpanded matrix display name CANCELLED; that must not keep the wait pending forever.
+matrix_cancelled_expr="$(cat <<'JSON'
+[
+  {"name":"tests (shard ${{ matrix.shard }}/4)","conclusion":"CANCELLED","status":"COMPLETED"},
+  {"name":"tests (shard 1/4)","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"tests (shard 2/4)","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"tests (shard 3/4)","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"tests (shard 4/4)","conclusion":"SUCCESS","status":"COMPLETED"},
+  {"name":"shellcheck + tests","conclusion":"SUCCESS","status":"COMPLETED"}
+]
+JSON
+)"
+if [[ "$(ci_rollup_conclusion_for_gating "$matrix_cancelled_expr" "")" == 'success' ]]; then
+  printf '[PASS] gating: CANCELLED expression placeholder ignored with empty required list\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] gating: expected success ignoring CANCELLED expression placeholder; got %s\n' \
+    "$(ci_rollup_conclusion_for_gating "$matrix_cancelled_expr" "")"
   fail=$(( fail + 1 ))
 fi
 
@@ -594,6 +706,84 @@ if grep -qF 'NOTE: CI_FAILED_RUN_LIST_UNAVAILABLE pr=1 exit=2' <<<"$failed_runs_
 else
   printf '[FAIL] ci-check-rollup: expected CI_FAILED_RUN_LIST_UNAVAILABLE + rc=1; got:\n%s\n' \
     "$failed_runs_list_err"
+  fail=$(( fail + 1 ))
+fi
+
+printf '\n=== functional: failures of cancelled, superseded runs are listed and dropped (#884) ===\n'
+sup_rollup='[
+  {"name":"agg","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/200/job/1"},
+  {"name":"ok","conclusion":"SUCCESS","detailsUrl":"https://github.com/o/r/actions/runs/300/job/2"},
+  {"context":"status-ctx","state":"FAILURE","conclusion":"FAILURE"},
+  {"name":"other-wf","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/400/job/3"},
+  {"name":"timed","conclusion":"TIMED_OUT","detailsUrl":"https://github.com/o/r/actions/runs/200/job/4"}
+]'
+sup_runs='[
+  {"databaseId":200,"workflowDatabaseId":7,"conclusion":"cancelled","status":"completed"},
+  {"databaseId":300,"workflowDatabaseId":7,"conclusion":"success","status":"completed"},
+  {"databaseId":400,"workflowDatabaseId":9,"conclusion":"cancelled","status":"completed"}
+]'
+sup_lines="$(ci_rollup_superseded_failures "$sup_rollup" "$sup_runs")"
+sup_expected=$'agg\t200\tdone\ntimed\t200\tdone'
+if [[ "$sup_lines" == "$sup_expected" ]]; then
+  printf '[PASS] ci-check-rollup: only failures of a cancelled run with a newer run of its workflow are listed\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: superseded failure lines wrong; got:\n%s\n' "$sup_lines"
+  fail=$(( fail + 1 ))
+fi
+sup_kept="$(ci_rollup_without_superseded_failures "$sup_rollup" "$sup_runs" | jq -c 'map(.name // .context)')"
+if [[ "$sup_kept" == '["ok","status-ctx","other-wf"]' ]]; then
+  printf '[PASS] ci-check-rollup: the rollup keeps passing rows, status contexts and a failure with nothing newer\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: kept rows wrong; got %s\n' "$sup_kept"
+  fail=$(( fail + 1 ))
+fi
+sup_gate="$(ci_rollup_conclusion_for_gating "$(ci_rollup_without_superseded_failures "$sup_rollup" "$sup_runs")" '')"
+if [[ "$sup_gate" == 'failure' ]]; then
+  printf '[PASS] ci-check-rollup: the remaining real failures still gate as failure\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: expected failure for the remaining rows; got %s\n' "$sup_gate"
+  fail=$(( fail + 1 ))
+fi
+
+sup_runs_waiting='[
+  {"databaseId":200,"workflowDatabaseId":7,"conclusion":"cancelled","status":"completed"},
+  {"databaseId":300,"workflowDatabaseId":7,"conclusion":"","status":"in_progress"}
+]'
+sup_wait_lines="$(ci_rollup_superseded_failures "$sup_rollup" "$sup_runs_waiting")"
+if [[ "$sup_wait_lines" == $'agg\t200\twaiting\ntimed\t200\twaiting' ]]; then
+  printf '[PASS] ci-check-rollup: a cancelled run whose newer run is still in progress is listed as waiting\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: expected waiting lines; got:\n%s\n' "$sup_wait_lines"
+  fail=$(( fail + 1 ))
+fi
+sup_wait_rollup='[
+  {"name":"agg","conclusion":"FAILURE","detailsUrl":"https://github.com/o/r/actions/runs/200/job/1"},
+  {"name":"ok","conclusion":"SUCCESS","detailsUrl":"https://github.com/o/r/actions/runs/300/job/2"}
+]'
+sup_wait_gate="$(ci_rollup_conclusion_for_gating "$(ci_rollup_without_superseded_failures "$sup_wait_rollup" "$sup_runs_waiting")" '')"
+if [[ "$sup_wait_gate" == 'pending' ]]; then
+  printf '[PASS] ci-check-rollup: the row stays as a pending one, so the gate waits instead of passing on what is left\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: expected pending while the newer run is in progress; got %s\n' "$sup_wait_gate"
+  fail=$(( fail + 1 ))
+fi
+
+sup_runs_newest_cancelled='[
+  {"databaseId":200,"workflowDatabaseId":7,"conclusion":"cancelled","status":"completed"},
+  {"databaseId":300,"workflowDatabaseId":7,"conclusion":"success","status":"completed"},
+  {"databaseId":350,"workflowDatabaseId":7,"conclusion":"cancelled","status":"completed"}
+]'
+sup_newest_lines="$(ci_rollup_superseded_failures "$sup_rollup" "$sup_runs_newest_cancelled")"
+if [[ -z "$sup_newest_lines" ]]; then
+  printf '[PASS] ci-check-rollup: only the newest newer run decides, and a newest run that was cancelled supersedes nothing\n'
+  pass=$(( pass + 1 ))
+else
+  printf '[FAIL] ci-check-rollup: expected no superseded rows when the newest run was cancelled; got:\n%s\n' "$sup_newest_lines"
   fail=$(( fail + 1 ))
 fi
 

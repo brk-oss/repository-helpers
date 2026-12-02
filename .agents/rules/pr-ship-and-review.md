@@ -37,7 +37,7 @@ After every later push, re-run **`scripts/dev/post-pr-submission-checks --pr <n>
 
 ### Conventional Commits PR titles (squash / release-please)
 
-`gh stack submit --auto` / `gt submit --publish` may set the PR title from the **branch name**, not Conventional Commits. When the repo squash-merges with `squash_merge_commit_title=PR_TITLE` and `squash_merge_commit_message=BLANK`, that title becomes the entire squash commit message and release-please’s signal.
+`gh stack submit --auto` may set the PR title from the **branch name**, not Conventional Commits. When the repo squash-merges with `squash_merge_commit_title=PR_TITLE` and `squash_merge_commit_message=BLANK`, that title becomes the entire squash commit message and release-please’s signal.
 
 Before the review loop or merge:
 
@@ -60,7 +60,7 @@ Say in the PR description whether the merge should close the issue. Default, unl
 
 1. A PR that completes an issue puts `Closes #N.` in its description as its own sentence, so the merge closes the issue. For an issue in another repository, qualify it: `Closes OWNER/REPOSITORY#N.`, because a bare `#N` means an issue in the PR's own repository.
 2. A PR that is only one step of a larger issue says `Part of #N.` and does not close it (for an issue in another repository write `Part of OWNER/REPOSITORY#N.`). The last PR of the series closes the issue, and it must target the default branch when it merges: GitHub ignores a closing keyword on a PR into any other branch (for example a lower layer of a stack), so close the issue explicitly after the work lands.
-3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. The merge confirmation this workflow already requires covers that.
+3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. Ask for that confirmation explicitly, naming each issue: approval to merge is not it.
 
 Avoid applying a "no closing keywords" convention to every PR regardless of whether it finishes the issue: finished issues then stay open and need a manual close pass. Spell the keyword as `.agents/rules/github-content-formatting.md` item 3 requires.
 
@@ -75,7 +75,12 @@ When `check` reports **`complete_ready: true`** (requires **agent sign-off** on 
 ```
 
 - **No self-approve** — `complete` emails the operator; it does not run `gh pr review --approve`.
-- **No `merge-it`.** Merge only after the user explicitly confirms, and only with `scripts/dev/merge-stack --pr <n>` (from the PR's worktree; in a consumer repo `${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack --pr <n>`): it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it, so name those PRs and get confirmation for the whole stack first. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
+- **Batch the fix pushes (#865).** CodeRabbit allows only a few reviews per hour and every push starts one, so triage all feedback before pushing, pass `pre-pr-checks`, and push once per round. For a series of pushes run `scripts/wait-for-agent-review hold --pr <n>` first and `scripts/wait-for-agent-review release --pr <n>` after (exit **14** means the PR is on hold, after any unanswered feedback (exit 3): nothing is waited for or asked, and it cannot complete while held: `release` lifts the hold and requests the one incremental review of the series). Details: the canonical skill.
+- **No `merge-it`.** Merge only after the user explicitly confirms, and only with `scripts/dev/merge-stack --pr <n>` (from the feature worktree of the repository that owns the PR; in a consumer repo `${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack --pr <n>`): it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it, so name those PRs and get confirmation for the whole stack first. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
+
+## Flaky tests are never accepted
+
+A test that fails and then passes on the same code is a **bug to fix**. Never record it as known-flaky, list it, skip or quarantine it, or retry until green. When CI goes green only on a rerun, `post-pr-submission-checks` fails with `CI_FLAKE_DETECTED`: fix the root cause and push the fix (rerunning does not clear it for that head). A flake in code this PR did not touch still gets an issue or PR first, linked from this PR.
 
 ## Exit codes (condensed)
 
@@ -93,5 +98,6 @@ When `check` reports **`complete_ready: true`** (requires **agent sign-off** on 
 | 9 | Wait idle break (`loop` continues) |
 | 10 | Required CI failed — agent fixes and resumes (no email; escalate only if unfixable) |
 | 11 | Permanent merge block — human intervention |
+| 14 | PR on hold (`hold` paused CodeRabbit) — nothing is waited for or asked until `release`; no email |
 
 See the Skill for triage of issue comments and pull-request review bodies, CodeRabbit on_push (`@coderabbitai review` is forbidden), cooldown/full-review gate, quota fallback chain, and give-up/complete paths.

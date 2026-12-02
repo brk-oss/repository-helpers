@@ -5,7 +5,7 @@ alwaysApply: true
 
 # PR workflow (repository-helpers)
 
-**Stacking tool:** read `.github/stacking-tool` first (see `.cursor/rules/stacking-tool.mdc`). This repo trials **`gh-stack`**; use `gh stack` / `.agents/skills/gh-stack/SKILL.md` instead of `gt create` when the marker is `gh-stack`. Prefer `scripts/dev/submit-stack` either way.
+**Stacking tool:** read `.github/stacking-tool` first (see `.cursor/rules/stacking-tool.mdc`). It must say `gh-stack` (Graphite is retired, repository-helpers#772); use `gh stack` / `.agents/skills/gh-stack/SKILL.md` and prefer `scripts/dev/submit-stack`.
 
 Follow this sequence for every PR unless the user explicitly overrides.
 
@@ -37,7 +37,7 @@ Prefer:
 scripts/dev/submit-stack
 ```
 
-Not bare `gt submit` without pre-pr-checks.
+Not a bare `gh stack submit` without pre-pr-checks.
 
 ## 4. Post-submit CI (monitor after every push)
 
@@ -87,7 +87,7 @@ Until merge-ready:
 3. Re-run `scripts/dev/post-pr-submission-checks --pr <number>` and fix any CI failures surfaced in the agent log report.
 4. Resolve merge conflicts if base moved (`gh stack rebase --remote origin` / `gh stack sync --remote origin`, or `scripts/wait-for-agent-review restack`).
 
-Do not merge manually. Merge only after the user explicitly confirms, and only with `scripts/dev/merge-stack --pr <n>` (from the PR's worktree; in a consumer repo `${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack --pr <n>`): it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it, so name those PRs and get confirmation for the whole stack first. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
+Do not merge manually. Merge only after the user explicitly confirms, and only with `scripts/dev/merge-stack --pr <n>` (from the feature worktree of the repository that owns the PR; in a consumer repo `${REPOSITORY_HELPERS_DIR:-$HOME/work/ai/repository-helpers}/scripts/dev/merge-stack --pr <n>`): it picks the right command for the repository's merge setup (`gh stack merge` for a stacked PR, the merge queue or auto-merge otherwise) and confirms the enqueue. For a PR in a gh stack, pass the top PR's number and run it from that stack's worktree: it refuses a lower layer, and it lands the top PR and every open PR below it, so name those PRs and get confirmation for the whole stack first. Do not call `gh pr merge` or `gh stack merge` by hand, do not add the `merge-it` label, and do not pipe the command through `tail` or `head`: read its exit status and output.
 
 ### Closing the issue
 
@@ -95,7 +95,7 @@ Say in the PR description whether the merge should close the issue. Default, unl
 
 1. A PR that completes an issue puts `Closes #N.` in its description as its own sentence, so the merge closes the issue. For an issue in another repository, qualify it: `Closes OWNER/REPOSITORY#N.`, because a bare `#N` means an issue in the PR's own repository.
 2. A PR that is only one step of a larger issue says `Part of #N.` and does not close it (for an issue in another repository write `Part of OWNER/REPOSITORY#N.`). The last PR of the series closes the issue, and it must target the default branch when it merges: GitHub ignores a closing keyword on a PR into any other branch (for example a lower layer of a stack), so close the issue explicitly after the work lands.
-3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. The merge confirmation this workflow already requires covers that.
+3. A PR with a closing keyword is merged only after the user agrees the issue is done, because the merge closes it. Ask for that confirmation explicitly, naming each issue: approval to merge is not it.
 
 Avoid applying a "no closing keywords" convention to every PR regardless of whether it finishes the issue: finished issues then stay open and need a manual close pass. Spell the keyword as `.agents/rules/github-content-formatting.md` item 3 requires.
 
